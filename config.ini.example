@@ -1,0 +1,4 @@
+[addsong]
+music_home_dir = ~/Music
+audio_ext = .mp3
+browser = firefox
