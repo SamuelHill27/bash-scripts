@@ -22,7 +22,7 @@ help() {
 	echo "$scriptName provides simplified systemd syncthing.service commands"
 	echo
 	echo "${bold}Usage${normal}: ${scriptName} [option] command"
-	echo "${bold}command${normal} is the name of the weblink you want to create."
+	echo "${bold}command${normal} is the name of the systemctl command you want to use."
 	echo
 	echo "Options:"
 	echo " - ${bold}h${normal}        Print this help"
@@ -37,7 +37,7 @@ help() {
 }
 
 syncthing() {
-    case "$1" in
+	case "$1" in
         "status")
             systemctl --user status syncthing.service;;
         "enable")
