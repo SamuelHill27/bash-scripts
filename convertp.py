@@ -156,19 +156,43 @@ def encode_args(source, target, args):
     # natively, because exiftool cannot write an icc profile into an avif
     return [
         "-vaapi_device", args.device,
-        "-noautorotate", "-i", source, "-frames:v", "1",
+        # avif signals rotation with an irot property that ffmpeg does not
+        # write, so a file leaning on the exif orientation tag alone comes out
+        # upright in viewers that read exif and sideways in those that only
+        # read irot. Letting ffmpeg apply the orientation here bakes it into
+        # the pixels, and copy_metadata clears the tag so nothing turns it twice
+        "-i", source, "-frames:v", "1",
         # The vcn encoder codes width in multiples of 8, and 4:2:0 chroma needs
         # an even height, so anything else gets rounded up and the added pixels
         # filled with zeroed chroma. That is not neutral grey but the furthest
         # green the colour space reaches. The container still declares the true
         # size, so the padding sits outside the image the file claims to be, but
         # every decoder here draws the coded frame instead and shows the bar
-        # p010 gives the tv->pc range conversion more headroom in near-black,
-        # where 8-bit only has a handful of levels to place shadow detail in
-        "-vf", "iccdetect,crop=trunc(iw/8)*8:trunc(ih/2)*2:0:0,format=p010,hwupload",
+        # nv12 rather than p010: the jpeg is 8-bit and so is every viewer that
+        # opens the result, and measured against these photos 10-bit cost about
+        # 1% more bytes for a marginally worse ssim and reproduced dark and sky
+        # gradients to exactly the same number of levels. It also puts the file
+        # in the depth android galleries exercise least
+        "-vf", "iccdetect,crop=trunc(iw/8)*8:trunc(ih/2)*2:0:0,format=nv12,hwupload",
         "-c:v", "av1_vaapi",
         "-rc_mode", "CQP",
         "-global_quality", str(args.quantiser),
+        "-f", "obu", target,
+    ]
+
+
+def remux_args(source, target):
+    # ffmpeg fills the avif's pixi box in from the pixel format it can see on
+    # the encoder, and a vaapi encoder only ever hands it an opaque hardware
+    # format, so muxing straight to avif writes a pixi claiming zero channels.
+    # That is invalid, and the strict parsers some android galleries decode
+    # with reject the file rather than draw it. Reading the encoded stream back
+    # as raw obu makes ffmpeg take the format from the bitstream instead, which
+    # fills pixi in correctly and tags the colour the encoder leaves
+    # unspecified as the srgb these jpegs already are
+    return [
+        "-f", "obu", "-i", source,
+        "-c", "copy",
         "-f", "avif", target,
     ]
 
@@ -176,18 +200,25 @@ def encode_args(source, target, args):
 def encode_avif(source, target, args):
     # Encode aside and swap in, so a failed encode never leaves a partial avif
     # behind for a later run to mistake for a finished conversion
+    temp_stream = f"{target}.obu.tmp"
     temp_target = f"{target}.tmp"
     try:
-        result = run_ffmpeg(encode_args(source, temp_target, args))
+        result = run_ffmpeg(encode_args(source, temp_stream, args))
+
+        if result.returncode != 0:
+            raise RuntimeError(report_ffmpeg_error(result))
+
+        result = run_ffmpeg(remux_args(temp_stream, temp_target))
 
         if result.returncode != 0:
             raise RuntimeError(report_ffmpeg_error(result))
 
         os.replace(temp_target, target)
-    except Exception:
-        if os.path.isfile(temp_target):
-            os.remove(temp_target)
-        raise
+    finally:
+        # The stream always, and the avif whenever the swap did not happen
+        for temp_file in (temp_stream, temp_target):
+            if os.path.isfile(temp_file):
+                os.remove(temp_file)
 
 
 def copy_metadata(source, target):
@@ -198,6 +229,25 @@ def copy_metadata(source, target):
             source,
             "-All:All",
             "-FileModifyDate",
+            # The jpeg keeps a gain map as a second image appended after the
+            # primary one, and xmp telling an hdr aware viewer to go and find
+            # it. Only the primary image comes through the encoder, so in the
+            # avif those directives describe something the file does not
+            # contain, and aves sizes the image off them rather than drawing
+            # it. The hdr+ makernote goes with them, being 77kb spent
+            # describing a jpeg this script is about to delete
+            "-XMP-hdrgm:all=",
+            "-XMP-GContainer:all=",
+            "-XMP-GCamera:HdrPlusMakernote=",
+            # Cropping to the encoder's alignment leaves the jpeg's own record
+            # of its width a few pixels out, so take it from the written avif
+            "-TagsFromFile",
+            "@",
+            "-ExifImageWidth<ImageWidth",
+            "-ExifImageHeight<ImageHeight",
+            # The encoder already turned the image the right way up, so the
+            # copied orientation would turn it a second time
+            "-Orientation#=1",
             "-overwrite_original",
             target,
         ],
