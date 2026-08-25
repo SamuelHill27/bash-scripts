@@ -1,5 +1,8 @@
+__pycache__
+
 weblink-list.txt
 config.ini
 convertp-test/
 convertm-test/
 webp2avif-test/
+convertp-repair-test/
