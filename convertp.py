@@ -3,6 +3,7 @@ import glob
 import os
 import shutil
 import subprocess
+import tempfile
 
 jpeg_exts = (".jpg", ".jpeg")
 avif_ext = ".avif"
@@ -198,27 +199,18 @@ def remux_args(source, target):
 
 
 def encode_avif(source, target, args):
-    # Encode aside and swap in, so a failed encode never leaves a partial avif
-    # behind for a later run to mistake for a finished conversion
-    temp_stream = f"{target}.obu.tmp"
-    temp_target = f"{target}.tmp"
-    try:
-        result = run_ffmpeg(encode_args(source, temp_stream, args))
+    # Runs in the work directory, which convert clears away whether or not this
+    # gets as far as the avif
+    stream = f"{target}.obu"
+    result = run_ffmpeg(encode_args(source, stream, args))
 
-        if result.returncode != 0:
-            raise RuntimeError(report_ffmpeg_error(result))
+    if result.returncode != 0:
+        raise RuntimeError(report_ffmpeg_error(result))
 
-        result = run_ffmpeg(remux_args(temp_stream, temp_target))
+    result = run_ffmpeg(remux_args(stream, target))
 
-        if result.returncode != 0:
-            raise RuntimeError(report_ffmpeg_error(result))
-
-        os.replace(temp_target, target)
-    finally:
-        # The stream always, and the avif whenever the swap did not happen
-        for temp_file in (temp_stream, temp_target):
-            if os.path.isfile(temp_file):
-                os.remove(temp_file)
+    if result.returncode != 0:
+        raise RuntimeError(report_ffmpeg_error(result))
 
 
 def copy_metadata(source, target):
@@ -262,6 +254,17 @@ def copy_metadata(source, target):
         print(f"  {result.stdout.strip()}")
 
 
+def work_root():
+    # Under the home directory rather than /tmp, which is a tmpfs here, so the
+    # finished avif can be renamed into the library instead of copied
+    root = os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+        "convertp",
+    )
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
 def convert(source, args):
     target = f"{os.path.splitext(source)[0]}{avif_ext}"
     action = "reusing existing avif" if os.path.isfile(target) else "encoding"
@@ -270,10 +273,24 @@ def convert(source, args):
     if args.dry_run:
         return
 
-    if action == "encoding":
-        encode_avif(source, target, args)
+    # The library is synced to the phone, and syncthing will happily send an
+    # avif that is still between the encode and exiftool's rewrite. The phone
+    # then indexes that version, and aves keeps the dimensions it read off it
+    # after the finished file lands. So every step happens on a copy outside
+    # the synced folder, and only the finished file is moved in, in one go
+    with tempfile.TemporaryDirectory(dir=work_root()) as work_dir:
+        work = os.path.join(work_dir, os.path.basename(target))
 
-    copy_metadata(source, target)
+        if action == "encoding":
+            encode_avif(source, work, args)
+        else:
+            shutil.copy2(target, work)
+
+        copy_metadata(source, work)
+
+        # A rename when the work directory shares the library's filesystem, so
+        # syncthing only ever sees the avif complete or not at all
+        shutil.move(work, target)
 
     if not args.keep:
         os.remove(source)
