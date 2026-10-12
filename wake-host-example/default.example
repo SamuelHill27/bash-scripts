@@ -1,0 +1,3 @@
+<hostname>
+
+NOTE: <hostname> must match the name of a host file (host.conf.example) where hostname is that of the device you want to connect to.
