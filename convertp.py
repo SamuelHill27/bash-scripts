@@ -219,8 +219,12 @@ def copy_metadata(source, target):
             "exiftool",
             "-TagsFromFile",
             source,
+            # The jpeg's modify date is deliberately left behind. Android's media
+            # scanner and aves only re-read a file whose modify date has moved,
+            # so stamping every version of the avif with the capture time kept
+            # them on whatever dimensions they first indexed. Galleries sort by
+            # the exif DateTimeOriginal that -All:All carries over anyway
             "-All:All",
-            "-FileModifyDate",
             # The jpeg keeps a gain map as a second image appended after the
             # primary one, and xmp telling an hdr aware viewer to go and find
             # it. Only the primary image comes through the encoder, so in the
