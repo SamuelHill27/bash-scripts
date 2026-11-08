@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# While someone is connected through GNOME Desktop Sharing (RDP), send the PC's sound
+# to a silent virtual output instead of the speakers. Desktop Sharing still captures it
+# and plays it on the RDP client. Switches back to the previous output on disconnect.
+
+SINK=rdp_only
+KEY=default.configured.audio.sink
+STATE="${XDG_RUNTIME_DIR:-/tmp}/rdp-audio-switch.prev"
+INTERVAL=2
+
+connected() {
+    # Only this user's Desktop Sharing daemon shows up with a process name here;
+    # Remote Login connections belong to the system daemon and are ignored.
+    ss -Htnp state established 2>/dev/null | grep -q '"gnome-remote-de"'
+}
+
+sink_exists() {
+    pw-cli ls Node 2>/dev/null | grep -q "node.name = \"$SINK\""
+}
+
+current_default() {
+    pw-metadata 0 "$KEY" 2>/dev/null | grep -oP "\"name\":\s*\"\K[^\"]+"
+}
+
+set_default() {
+    pw-metadata 0 "$KEY" "{ \"name\": \"$1\" }" Spa:String:JSON >/dev/null
+}
+
+silence() {
+    local prev
+    prev=$(current_default)
+    [ "$prev" = "$SINK" ] && prev=""
+    printf '%s' "$prev" > "$STATE"
+
+    if ! sink_exists; then
+        pw-cli create-node adapter "{ factory.name=support.null-audio-sink node.name=$SINK node.description=\"RDP Only (silent)\" media.class=Audio/Sink object.linger=true audio.position=[FL FR] }" >/dev/null
+        sleep 1
+    fi
+    set_default "$SINK"
+    echo "RDP connected: PC speakers silenced (previous output: ${prev:-auto})"
+}
+
+restore() {
+    local prev
+    prev=$(cat "$STATE" 2>/dev/null)
+    rm -f "$STATE"
+
+    if [ -n "$prev" ]; then
+        set_default "$prev"
+    else
+        pw-metadata -d 0 "$KEY" >/dev/null
+    fi
+    sink_exists && pw-cli destroy "$SINK" >/dev/null
+    echo "RDP disconnected: PC speakers restored (${prev:-auto})"
+}
+
+# A silent output left over from an earlier run counts as "silenced", so it gets cleaned up.
+active=0
+sink_exists && active=1
+
+trap '[ "$active" = 1 ] && restore; exit 0' TERM INT
+
+while true; do
+    if connected; then
+        [ "$active" = 1 ] || { silence; active=1; }
+    else
+        [ "$active" = 0 ] || { restore; active=0; }
+    fi
+    sleep "$INTERVAL"
+done
