@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# wifiband - see and control which Wi-Fi band the laptop uses.
+#
+# Locks are saved per Wi-Fi connection (e.g. only your home network), using
+# NetworkManager's wifi.band setting, so they survive reboots and
+# don't affect other networks.
+
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: wifiband [command] [args]
+
+  status            Current network, band, channel, signal and lock state (default)
+  lock 2.4|5        Lock the current connection to one band (reconnects briefly)
+  unlock | auto     Remove the lock so the laptop switches bands automatically
+  toggle [2.4|5]    Switch between auto and locked (default lock band: 2.4)
+  bands             Which bands your Wi-Fi card supports, and which this network offers
+  scan              List every access point for the current network, by band
+  watch [secs]      Live view of band and signal (default every 2s, Ctrl-C to stop)
+  log [hours]       Recent band switches and disconnects (default: last 3 hours)
+  speedtest         Ping to router and internet, plus download/upload speed
+                    (uses speed.cloudflare.com, ~35MB of data)
+  help              Show this help
+
+Options:
+  -c NAME           Act on connection NAME instead of the active Wi-Fi connection
+EOF
+}
+
+die() { echo "wifiband: $*" >&2; exit 1; }
+
+# ---- helpers ---------------------------------------------------------------
+
+wifi_dev() {
+    nmcli -t -f DEVICE,TYPE device | awk -F: '$2=="wifi"{print $1; exit}'
+}
+
+active_conn() {
+    local dev; dev=$(wifi_dev)
+    [ -n "$dev" ] || return 0
+    nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null
+}
+
+freq_to_band() {
+    local f=${1%%.*}
+    if   [ "$f" -lt 3000 ]; then echo "2.4GHz"
+    elif [ "$f" -lt 5925 ]; then echo "5GHz"
+    else                         echo "6GHz"
+    fi
+}
+
+freq_to_channel() {
+    local f=${1%%.*}
+    if   [ "$f" -eq 2484 ]; then echo 14
+    elif [ "$f" -lt 3000 ]; then echo $(( (f - 2407) / 5 ))
+    elif [ "$f" -lt 5925 ]; then echo $(( (f - 5000) / 5 ))
+    else                         echo $(( (f - 5950) / 5 ))
+    fi
+}
+
+# Rough guide to what a signal level means in practice.
+signal_rating() {
+    local s=$1
+    if   [ "$s" -ge -55 ]; then echo "excellent"
+    elif [ "$s" -ge -67 ]; then echo "good (fine for video calls)"
+    elif [ "$s" -ge -75 ]; then echo "fair (calls may stutter)"
+    else                        echo "poor (expect dropouts)"
+    fi
+}
+
+is_dfs() {
+    local ch=$1
+    [ "$ch" -ge 52 ] && [ "$ch" -le 144 ]
+}
+
+band_setting() {
+    nmcli -g 802-11-wireless.band connection show "$1" 2>/dev/null
+}
+
+describe_setting() {
+    case "$1" in
+        bg) echo "locked to 2.4GHz" ;;
+        a)  echo "locked to 5GHz" ;;
+        "") echo "automatic" ;;
+        *)  echo "$1" ;;
+    esac
+}
+
+parse_band() {
+    case "${1:-}" in
+        2.4|2.4ghz|2.4GHz|2|bg) echo bg ;;
+        5|5ghz|5GHz|a)          echo a ;;
+        6|6ghz|6GHz)            die "6GHz can't be locked: NetworkManager only supports 2.4 and 5 here" ;;
+        *)                      die "unknown band '${1:-}' (use 2.4 or 5)" ;;
+    esac
+}
+
+reconnect() {
+    echo "Reconnecting '$1' to apply (Wi-Fi drops for a few seconds)..."
+    nmcli connection up "$1" >/dev/null
+    echo
+    cmd_status
+}
+
+# ---- commands --------------------------------------------------------------
+
+cmd_status() {
+    local dev link freq ch band sig rx tx
+    dev=$(wifi_dev)
+    [ -n "$dev" ] || die "no Wi-Fi device found"
+    link=$(iw dev "$dev" link)
+    if ! grep -q '^Connected' <<<"$link"; then
+        echo "Not connected (device $dev)"
+        [ -n "$CONN" ] && echo "Band setting for '$CONN': $(describe_setting "$(band_setting "$CONN")")"
+        return
+    fi
+    freq=$(awk '/freq:/{print $2}' <<<"$link")
+    sig=$(awk '/signal:/{print $2}' <<<"$link")
+    rx=$(awk -F': ' '/rx bitrate/{split($2,a," "); print a[1]" "a[2]}' <<<"$link")
+    tx=$(awk -F': ' '/tx bitrate/{split($2,a," "); print a[1]" "a[2]}' <<<"$link")
+    ch=$(freq_to_channel "$freq")
+    band=$(freq_to_band "$freq")
+
+    printf '%-12s %s\n' "Network:"  "$(awk -F': ' '/SSID/{print $2}' <<<"$link")  (connection '$CONN')"
+    printf '%-12s %s\n' "Band:"     "$band"
+    printf '%-12s %s\n' "Channel:"  "$ch ($freq MHz)$( [ "$band" = 5GHz ] && is_dfs "$ch" && echo ', DFS - may move if radar is detected')"
+    printf '%-12s %s\n' "Signal:"   "$sig dBm - $(signal_rating "$sig")"
+    printf '%-12s %s\n' "Link speed:" "down $rx, up $tx  (radio rate, real speeds are lower)"
+    printf '%-12s %s\n' "Radio:"    "$(awk '/Connected to/{print $3}' <<<"$link")"
+    printf '%-12s %s\n' "Setting:"  "$(describe_setting "$(band_setting "$CONN")")"
+}
+
+cmd_lock() {
+    local want; want=$(parse_band "${1:-}")
+    [ -n "$CONN" ] || die "not connected to Wi-Fi (use -c NAME)"
+    if [ "$(band_setting "$CONN")" = "$want" ]; then
+        echo "'$CONN' is already $(describe_setting "$want")."
+        return
+    fi
+    nmcli connection modify "$CONN" 802-11-wireless.band "$want"
+    echo "'$CONN' is now $(describe_setting "$want")."
+    reconnect "$CONN"
+}
+
+cmd_unlock() {
+    [ -n "$CONN" ] || die "not connected to Wi-Fi (use -c NAME)"
+    if [ -z "$(band_setting "$CONN")" ]; then
+        echo "'$CONN' is already automatic."
+        return
+    fi
+    nmcli connection modify "$CONN" 802-11-wireless.band ""
+    echo "'$CONN' is now automatic."
+    reconnect "$CONN"
+}
+
+cmd_toggle() {
+    [ -n "$CONN" ] || die "not connected to Wi-Fi (use -c NAME)"
+    if [ -n "$(band_setting "$CONN")" ]; then
+        cmd_unlock
+    else
+        cmd_lock "${1:-2.4}"
+    fi
+}
+
+cmd_bands() {
+    local dev phy ssid
+    dev=$(wifi_dev)
+    [ -n "$dev" ] || die "no Wi-Fi device found"
+    phy=$(iw dev "$dev" info | awk '/wiphy/{print "phy"$2}')
+
+    echo "Wi-Fi card ($phy) - usable channels per band:"
+    iw phy "$phy" info | awk '
+        /^\tBand [0-9]+:/ { b=$2; sub(":","",b); seen[b]=1 }
+        /\* [0-9.]+ MHz/  { if ($0 ~ /disabled/) off[b]++; else on[b]++ }
+        END {
+            name["1"]="2.4GHz"; name["2"]="5GHz"; name["4"]="6GHz"; name["3"]="60GHz"
+            for (k in seen) printf "  %-7s %3d usable, %3d disabled%s\n", name[k], on[k]+0, off[k]+0, (on[k]+0==0 ? "  (not available)" : "")
+        }' | sort -k1,1n
+    echo "  Regulatory region: $(iw reg get | awk '/^country/{print $2; exit}' | tr -d :)"
+    echo
+
+    ssid=$(iw dev "$dev" link | awk -F': ' '/SSID/{print $2}')
+    if [ -n "$ssid" ]; then
+        echo "Bands offered by '$ssid' (from last scan):"
+        nmcli -t -f SSID,FREQ device wifi list ifname "$dev" 2>/dev/null \
+            | awk -F: -v s="$ssid" '$1==s{split($2,a," "); print a[1]}' \
+            | while read -r f; do echo "  $(freq_to_band "$f")"; done | sort -u
+    fi
+}
+
+cmd_scan() {
+    local dev ssid
+    dev=$(wifi_dev)
+    ssid=$(iw dev "$dev" link | awk -F': ' '/SSID/{print $2}')
+    [ -n "$ssid" ] || die "not connected to Wi-Fi"
+    echo "Scanning..."
+    nmcli device wifi rescan ifname "$dev" 2>/dev/null || true
+    sleep 3
+    printf '\n  %-7s %-7s %-8s %-19s %s\n' "BAND" "CHAN" "SIGNAL" "RADIO" ""
+    nmcli -t -e no -f IN-USE,SSID,BSSID,FREQ,CHAN,SIGNAL device wifi list ifname "$dev" \
+        | awk -F: -v s="$ssid" '{
+              # BSSID contains colons, so rebuild fields from the ends.
+              inuse=$1; sig=$NF; chan=$(NF-1); freq=$(NF-2)
+              bssid=$(NF-8); for (i=NF-7; i<=NF-3; i++) bssid=bssid":"$i
+              name=$2; for (i=3; i<NF-8; i++) name=name":"$i
+              if (name==s) print inuse"|"bssid"|"freq"|"chan"|"sig }' \
+        | while IFS='|' read -r inuse bssid freq chan sig; do
+              printf '  %-7s %-7s %-8s %-19s %s\n' "$(freq_to_band "${freq%% *}")" "$chan" "$sig%" "$bssid" \
+                  "$( [ "$inuse" = '*' ] && echo '<- connected')"
+          done
+    echo
+    echo "  (SIGNAL here is NetworkManager's 0-100% scale; 'wifiband status' shows dBm.)"
+}
+
+cmd_watch() {
+    local secs=${1:-2} dev link freq sig
+    dev=$(wifi_dev)
+    echo "Watching $dev every ${secs}s - Ctrl-C to stop"
+    printf '%-9s %-7s %-5s %-9s %s\n' "TIME" "BAND" "CHAN" "SIGNAL" "QUALITY"
+    while true; do
+        link=$(iw dev "$dev" link)
+        if grep -q '^Connected' <<<"$link"; then
+            freq=$(awk '/freq:/{print $2}' <<<"$link")
+            sig=$(awk '/signal:/{print $2}' <<<"$link")
+            printf '%-9s %-7s %-5s %-9s %s\n' "$(date +%T)" "$(freq_to_band "$freq")" \
+                "$(freq_to_channel "$freq")" "$sig dBm" "$(signal_rating "$sig")"
+        else
+            printf '%-9s %s\n' "$(date +%T)" "-- disconnected --"
+        fi
+        sleep "$secs"
+    done
+}
+
+cmd_log() {
+    local hours=${1:-3}
+    echo "Wi-Fi events in the last ${hours}h:"
+    journalctl --since "-${hours}h" --no-pager -o short-iso -u wpa_supplicant 2>/dev/null \
+        | grep -E 'Preferred List|Trying to authenticate|CTRL-EVENT-DISCONNECTED|TEMP-DISABLED' \
+        | sed -E 's/^[0-9-]+T([0-9:]+)\+[0-9:]+ .*wlp[^:]*: /\1  /' \
+        | sed -E \
+            -e 's/WNM: Preferred List Available/router asked laptop to switch band/' \
+            -e "s/SME: Trying to authenticate with ([0-9a-f:]+) \(SSID='([^']*)' freq=([0-9]+) MHz\)/connecting to \2 on \3 MHz/" \
+            -e 's/CTRL-EVENT-DISCONNECTED bssid=([0-9a-f:]+) reason=([0-9]+).*/disconnected (reason \2)/' \
+            -e 's/CTRL-EVENT-SSID-TEMP-DISABLED.*/network temporarily disabled after failures/' \
+        | awk '{ if (match($0, /on ([0-9]+) MHz/, m)) { b = (m[1] < 3000 ? "2.4GHz" : (m[1] < 5925 ? "5GHz" : "6GHz")); sub(/on [0-9]+ MHz/, "on " b) } print "  " $0 }'
+    echo
+    local j; j=$(journalctl --since "-${hours}h" --no-pager -u wpa_supplicant 2>/dev/null)
+    echo "Totals: $(grep -c 'Preferred List' <<<"$j" || true) switch requests from router," \
+         "$(grep -c 'Trying to authenticate' <<<"$j" || true) connection attempts," \
+         "$(grep -c 'CTRL-EVENT-DISCONNECTED' <<<"$j" || true) disconnects"
+}
+
+# Prints "avg_ms jitter_ms loss_pct" for a ping target, or nothing on failure.
+ping_stats() {
+    ping -q -c 20 -i 0.2 -W 2 "$1" 2>/dev/null | awk '
+        /packet loss/ { for (i=1; i<=NF; i++) if ($i ~ /%$/) { loss=$i; sub("%","",loss) } }
+        /^rtt/        { split($4, r, "/"); avg=r[2]; jit=r[4] }
+        END           { if (loss != "") printf "%s %s %s\n", (avg==""?"-":avg), (jit==""?"-":jit), loss }'
+}
+
+print_ping() {
+    local label=$1 target=$2 stats avg jit loss verdict
+    stats=$(ping_stats "$target")
+    if [ -z "$stats" ]; then
+        printf '  %-22s failed to reach %s\n' "$label" "$target"
+        return
+    fi
+    read -r avg jit loss <<<"$stats"
+    if [ "$avg" = "-" ]; then
+        printf '  %-22s no replies (%s%% loss)\n' "$label" "$loss"
+        return
+    fi
+    if   [ "${loss%.*}" -gt 2 ] || [ "${jit%.*}" -ge 30 ]; then verdict="poor for calls"
+    elif [ "${loss%.*}" -gt 0 ] || [ "${jit%.*}" -ge 10 ]; then verdict="ok"
+    else verdict="good"
+    fi
+    printf '  %-22s %6.1f ms   jitter %5.1f ms   loss %s%%   (%s)\n' "$label" "$avg" "$jit" "$loss" "$verdict"
+}
+
+# Prints Mbit/s for a curl transfer, using curl's measured bytes/sec.
+to_mbit() { awk -v b="$1" 'BEGIN { printf "%.1f", b * 8 / 1000000 }'; }
+
+cmd_speedtest() {
+    local gw down up
+    gw=$(ip route | awk '/^default/{print $3; exit}')
+
+    cmd_status | grep -E '^(Band|Signal):'
+    echo
+    echo "Ping (20 pings each):"
+    [ -n "$gw" ] && print_ping "Router (Wi-Fi only):" "$gw"
+    print_ping "Internet (1.1.1.1):" 1.1.1.1
+    echo
+
+    echo "Speed (Cloudflare):"
+    printf '  %-22s ' "Download:"
+    down=$(curl -s -o /dev/null --max-time 20 -w '%{speed_download}' \
+        'https://speed.cloudflare.com/__down?bytes=25000000') || true
+    [ -n "$down" ] && [ "${down%.*}" -gt 0 ] && echo "$(to_mbit "$down") Mbit/s" || echo "failed"
+
+    printf '  %-22s ' "Upload:"
+    up=$(head -c 10000000 /dev/zero | curl -s -o /dev/null --max-time 20 -w '%{speed_upload}' \
+        --data-binary @- 'https://speed.cloudflare.com/__up') || true
+    [ -n "$up" ] && [ "${up%.*}" -gt 0 ] && echo "$(to_mbit "$up") Mbit/s" || echo "failed"
+    echo
+    echo "  Router ping bad, internet bad   -> Wi-Fi problem (signal, band switching)"
+    echo "  Router ping good, internet bad  -> broadband line or beyond"
+}
+
+# ---- main ------------------------------------------------------------------
+
+CONN=""
+if [ "${1:-}" = "-c" ]; then
+    [ -n "${2:-}" ] || die "-c needs a connection name"
+    CONN=$2; shift 2
+else
+    CONN=$(active_conn)
+fi
+
+cmd=${1:-status}; shift || true
+case "$cmd" in
+    status)       cmd_status ;;
+    lock)         cmd_lock "$@" ;;
+    unlock|auto)  cmd_unlock ;;
+    toggle)       cmd_toggle "$@" ;;
+    bands)        cmd_bands ;;
+    scan)         cmd_scan ;;
+    watch)        cmd_watch "$@" ;;
+    log)          cmd_log "$@" ;;
+    speedtest)    cmd_speedtest ;;
+    help|-h|--help) usage ;;
+    *)            usage; exit 1 ;;
+esac
