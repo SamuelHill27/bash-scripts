@@ -217,6 +217,16 @@ def copy_metadata(source, target):
     result = subprocess.run(
         [
             "exiftool",
+            # Android's ExifInterface reads an avif as heif, and stores the
+            # size it gets from the container before it has read the exif. It
+            # encodes that size in big-endian, the byte order it starts with,
+            # then decodes it in whatever order the exif turns out to use. A
+            # pixel jpeg's exif is little-endian, so the media store recorded
+            # 2264x4032 as 55304x49167, and every gallery reading from it
+            # showed that. Writing the exif big-endian makes the two orders
+            # agree. ExifByteOrder only applies to exif that is being created,
+            # so any exif already on a reused avif is cleared first
+            "-Exif:All=",
             "-TagsFromFile",
             source,
             # The jpeg's modify date is deliberately left behind. Android's media
@@ -244,6 +254,7 @@ def copy_metadata(source, target):
             # The encoder already turned the image the right way up, so the
             # copied orientation would turn it a second time
             "-Orientation#=1",
+            "-ExifByteOrder=MM",
             "-overwrite_original",
             target,
         ],
