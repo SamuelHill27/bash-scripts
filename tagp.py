@@ -1,0 +1,577 @@
+import argparse
+import base64
+import fcntl
+import http.client
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+image_exts = (".avif", ".jpg", ".jpeg", ".webp", ".png", ".heic")
+
+# GeoNames, CC BY 4.0. Every town over a thousand people, plus the names of
+# the regions and countries they sit in, is enough to name where a photo was
+# taken without sending its coordinates anywhere
+geonames_url = "https://download.geonames.org/export/dump/"
+geonames_files = ("cities1000.zip", "admin1CodesASCII.txt", "countryInfo.txt")
+
+# A town further than this from the photo is not where it was taken, but it
+# still says which region and country it was in, up to the second distance
+place_km = 25
+region_km = 100
+
+max_keywords = 15
+
+# Ollama here keeps a model loaded for good, and while qwen3.5 is loaded it
+# holds about 7 GB of ram as well as the vram. On a 14 GB machine that left
+# the desktop to be killed for memory, so each request asks for the model to
+# be let go a couple of minutes after the last photo instead
+keep_alive = "2m"
+
+# A refused or dropped connection has meant the kernel killing ollama for
+# memory and systemd bringing it back, so it gets this long to return before
+# the run gives up and leaves the rest for the next one
+retry_waits = (30, 60, 120)
+connection_errors = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError)
+
+prompt = (
+    "Index this photo for a photo library search. caption: one plain sentence "
+    "under 20 words saying what the photo shows. keywords: 8 to 15 lowercase "
+    "search terms of one or two words each, covering the main objects, the kind "
+    "of place or scene, any activity, notable colours, and any brand names or "
+    "legible text. Use British spelling. No sentences, no duplicates, and "
+    "nothing that is not visible in the photo. Reply with only a json object "
+    'shaped like {"caption": "...", "keywords": ["...", "..."]}'
+)
+
+# Ollama is meant to hold the model to this shape, but with thinking turned off
+# qwen3.5 still wraps it in a markdown fence, so describe cuts the object out
+# of whatever comes back rather than trusting it to be bare json
+reply_schema = {
+    "type": "object",
+    "properties": {
+        "caption": {"type": "string"},
+        "keywords": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["caption", "keywords"],
+}
+
+verbose = False
+ansi_orange = "38;5;208"
+ansi_red = "38;5;196"
+
+
+def color_text(text, color_code):
+    return f"\033[{color_code}m{text}\033[0m"
+
+
+def get_args(parser):
+    parser.add_argument(
+        "directory", type=str, nargs="?", help="The directory of images to tag"
+    )
+
+    parser.add_argument(
+        "-m",
+        "--model",
+        type=str,
+        default="qwen3.5",
+        help="Ollama vision model that looks at each photo (default: qwen3.5)",
+    )
+
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="http://127.0.0.1:11434",
+        help="Where ollama is listening (default: http://127.0.0.1:11434)",
+    )
+
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        # Ollama answers one photo at a time on this gpu, so a second job only
+        # overlaps decoding and writing with the model, worth about a tenth.
+        # Memory is the thing in short supply here, so one is the default
+        default=1,
+        help="How many photos to work on at once (default: 1)",
+    )
+
+    parser.add_argument(
+        "-l",
+        "--limit",
+        type=int,
+        help="Tag at most this many photos, newest first",
+    )
+
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Tag photos again even if they already have tags, replacing them",
+    )
+
+    parser.add_argument(
+        "--fetch-places",
+        action="store_true",
+        help="Download the GeoNames place names that locations are looked up in",
+    )
+
+    parser.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="Also tag images in sub directories",
+    )
+
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Show the tags each photo would get without writing them",
+    )
+
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Output helpful information during script execution",
+    )
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def data_dir():
+    return os.path.join(
+        os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+        "tagp",
+    )
+
+
+def work_root():
+    # Outside the synced folder, so syncthing never sees a half written image,
+    # but on the same filesystem so the finished one is renamed into place
+    root = os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+        "tagp",
+    )
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def fetch_places():
+    directory = data_dir()
+    os.makedirs(directory, exist_ok=True)
+    for name in geonames_files:
+        print(f"downloading {name}")
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+            temp = handle.name
+            try:
+                with urllib.request.urlopen(geonames_url + name, timeout=120) as response:
+                    shutil.copyfileobj(response, handle)
+            except Exception:
+                os.remove(temp)
+                raise
+
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(temp) as archive:
+                archive.extract(name.replace(".zip", ".txt"), directory)
+            os.remove(temp)
+        else:
+            os.replace(temp, os.path.join(directory, name))
+
+
+def distance_km(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (
+        math.sin((p2 - p1) / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+    )
+    return 12742 * math.asin(math.sqrt(a))
+
+
+class Places:
+    def __init__(self, directory):
+        def rows(name):
+            with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.startswith("#"):
+                        yield line.rstrip("\n").split("\t")
+
+        self.countries = {row[0]: row[4] for row in rows("countryInfo.txt") if len(row) > 4}
+        self.regions = {row[0]: row[1] for row in rows("admin1CodesASCII.txt") if len(row) > 1}
+
+        # Bucketed by whole degree, so a lookup only measures the distance to
+        # the towns in the photo's square and the eight around it
+        self.grid = {}
+        for row in rows("cities1000.txt"):
+            lat, lon = float(row[4]), float(row[5])
+            self.grid.setdefault((math.floor(lat), math.floor(lon)), []).append(
+                (lat, lon, row[1], row[8], row[10])
+            )
+
+    def lookup(self, lat, lon):
+        best = None
+        for dlat in (-1, 0, 1):
+            for dlon in (-1, 0, 1):
+                cell = (math.floor(lat) + dlat, math.floor(lon) + dlon)
+                for town in self.grid.get(cell, ()):
+                    distance = distance_km(lat, lon, town[0], town[1])
+                    if best is None or distance < best[0]:
+                        best = (distance, town)
+
+        if best is None or best[0] > region_km:
+            return {}
+
+        distance, (_, _, name, country_code, region_code) = best
+        return {
+            "city": name if distance <= place_km else None,
+            "state": self.regions.get(f"{country_code}.{region_code}"),
+            "country": self.countries.get(country_code),
+            "country_code": country_code,
+        }
+
+
+def load_places():
+    directory = data_dir()
+    needed = [name.replace(".zip", ".txt") for name in geonames_files]
+    if not all(os.path.isfile(os.path.join(directory, name)) for name in needed):
+        return None
+    return Places(directory)
+
+
+def ollama(path, args, body=None):
+    request = urllib.request.Request(
+        args.host.rstrip("/") + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=300) as response:
+        return json.load(response)
+
+
+def validate_args(args):
+    if args.directory is None:
+        if args.fetch_places:
+            return
+        print(color_text("Error: no directory given", ansi_red))
+        exit(1)
+
+    if not os.path.isdir(args.directory):
+        print(color_text(f"Error: '{args.directory}' is not a directory", ansi_red))
+        exit(1)
+
+    for dependency in ("exiftool", "ffmpeg"):
+        if shutil.which(dependency) is None:
+            print(color_text(f"Error: {dependency} is not installed", ansi_red))
+            exit(1)
+
+    try:
+        models = [model["name"] for model in ollama("/api/tags", args)["models"]]
+    except Exception as e:
+        print(color_text(f"Error: ollama is not answering at {args.host} ({e})", ansi_red))
+        exit(1)
+
+    if args.model not in models and f"{args.model}:latest" not in models:
+        print(color_text(f"Error: ollama has no model called '{args.model}'", ansi_red))
+        exit(1)
+
+
+def find_images(directory, recursive):
+    images = []
+    for root, dirs, files in os.walk(directory):
+        dirs.sort()
+        images += [
+            os.path.join(root, file)
+            for file in sorted(files)
+            if file.lower().endswith(image_exts)
+        ]
+        if not recursive:
+            break
+    return images
+
+
+def read_tags(paths):
+    # A few hundred files to each exiftool rather than one exiftool per file,
+    # which over the whole library is a minute against an hour
+    tags = {}
+    for start in range(0, len(paths), 500):
+        result = run(
+            ["exiftool", "-j", "-n", "-G1", "-fast", "-q", "-q",
+             "-XMP-dc:Subject", "-Composite:GPSLatitude", "-Composite:GPSLongitude",
+             "-File:FileTypeExtension"]
+            + paths[start : start + 500]
+        )
+        if result.stdout.strip():
+            tags.update((entry["SourceFile"], entry) for entry in json.loads(result.stdout))
+    return tags
+
+
+def preview(path, target):
+    # The model sees a 1024 pixel copy. That is plenty to read a label, and a
+    # full size frame would only cost it time. One decoder thread halves the
+    # memory a photosphere takes to decode and is no slower on a single frame
+    result = run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1", "-i", path,
+         "-frames:v", "1",
+         "-vf", "scale=1024:1024:force_original_aspect_ratio=decrease:force_divisible_by=2",
+         "-q:v", "4", target]
+    )
+    if result.returncode != 0:
+        lines = result.stderr.strip().splitlines()
+        raise RuntimeError(lines[0] if lines else "ffmpeg failed")
+
+
+def describe(image, args):
+    with open(image, "rb") as handle:
+        picture = base64.b64encode(handle.read()).decode()
+
+    reply = ollama(
+        "/api/chat",
+        args,
+        {
+            "model": args.model,
+            "stream": False,
+            # Thinking first costs several seconds a photo and adds nothing
+            # to a list of what is in it
+            "think": False,
+            "format": reply_schema,
+            "keep_alive": keep_alive,
+            "options": {"temperature": 0.2},
+            "messages": [{"role": "user", "content": prompt, "images": [picture]}],
+        },
+    )
+    text = reply["message"]["content"]
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end < start:
+        raise ValueError(f"the model did not answer in json: {text[:80]!r}")
+    content = json.loads(text[start : end + 1])
+    keywords = content["keywords"]
+    if isinstance(keywords, str):
+        keywords = keywords.split(",")
+    return " ".join(str(content["caption"]).split()), list(keywords)
+
+
+class OllamaDown(Exception):
+    pass
+
+
+def describe_with_retries(image, args):
+    waits = list(retry_waits)
+    asked_again = False
+    while True:
+        try:
+            return describe(image, args)
+        except connection_errors as e:
+            if not waits:
+                raise OllamaDown(e)
+            time.sleep(waits.pop(0))
+        except (ValueError, KeyError, TypeError):
+            # Usually a quote the model forgot to escape. Asking again gets a
+            # different answer, but a photo that trips it twice is left be
+            if asked_again:
+                raise
+            asked_again = True
+
+
+def clean_keywords(keywords):
+    cleaned = []
+    for keyword in keywords:
+        keyword = " ".join(str(keyword).replace(",", " ").lower().split())
+        # Anything longer is a phrase the model slipped in, which nobody would
+        # type into a search box
+        if keyword and len(keyword) <= 30 and len(keyword.split()) <= 3 and keyword not in cleaned:
+            cleaned.append(keyword)
+    return cleaned[:max_keywords]
+
+
+def ascii_text(text):
+    # Exif strings are ascii, and android's exif reader drops what is not
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+
+
+def tag_args(caption, subjects, location):
+    description = ascii_text(f"{caption} ({', '.join(subjects)})")
+    args = [f"-XMP-dc:Subject={subject}" for subject in subjects]
+    args += [
+        f"-XMP-dc:Description={caption}",
+        # Android copies this into the media store's description column, the
+        # one place in it any gallery could search the tags from
+        f"-EXIF:ImageDescription={description}",
+    ]
+    for tag, key in (
+        ("XMP-photoshop:City", "city"),
+        ("XMP-photoshop:State", "state"),
+        ("XMP-photoshop:Country", "country"),
+        ("XMP-iptcCore:CountryCode", "country_code"),
+    ):
+        if location.get(key):
+            args.append(f"-{tag}={location[key]}")
+    return args
+
+
+def write_tags(path, caption, subjects, location, real_ext, work_dir):
+    # Exiftool will not write to a file whose extension says something other
+    # than what is inside it, like the jpegs some phones save as .heic, so the
+    # copy is named for what it really is and renamed back on the way in
+    stem, ext = os.path.splitext(os.path.basename(path))
+    work = os.path.join(work_dir, f"{stem}.{real_ext or ext.lstrip('.')}")
+    shutil.copy2(path, work)
+    result = run(
+        ["exiftool", "-overwrite_original",
+         # Only applies if the file has no exif yet. Little-endian exif is what
+         # had android reading the size of these photos backwards
+         "-ExifByteOrder=MM"]
+        + tag_args(caption, subjects, location)
+        + [work]
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "exiftool failed")
+
+    before = os.stat(path)
+    # A rename when the work directory shares the library's filesystem
+    shutil.move(work, path)
+
+    # The media scanner and aves only re-read a file whose modify date has
+    # moved. A photo with no DateTimeOriginal is dated by its modify date
+    # though, so stamping it with the time of tagging would move it to today.
+    # One second on is enough to be read again and nowhere near enough to
+    # change where it sorts
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+
+
+def tag(path, tags, places, args):
+    location = {}
+    lat, lon = tags.get("Composite:GPSLatitude"), tags.get("Composite:GPSLongitude")
+    # Some phones write 0,0 when they never got a fix
+    if places is not None and isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and (lat or lon):
+        location = places.lookup(lat, lon)
+
+    with tempfile.TemporaryDirectory(dir=work_root()) as work_dir:
+        image = os.path.join(work_dir, "preview.jpg")
+        preview(path, image)
+        caption, keywords = describe_with_retries(image, args)
+
+        subjects = clean_keywords(keywords)
+        for key in ("city", "state", "country"):
+            if location.get(key) and location[key] not in subjects:
+                subjects.append(location[key])
+
+        if not subjects:
+            raise RuntimeError("the model gave no keywords")
+
+        if not args.dry_run:
+            real_ext = str(tags.get("File:FileTypeExtension") or "").lower()
+            write_tags(path, caption, subjects, location, real_ext, work_dir)
+
+    return caption, subjects
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=f"{os.path.basename(__file__)} tags every untagged photo in a "
+        "directory with what a local vision model sees in it and where it was "
+        "taken, as xmp keywords and an exif description, so galleries can search "
+        "for them"
+    )
+
+    get_args(parser)
+    args, unknown_args = parser.parse_known_args()
+
+    global verbose
+    verbose = args.verbose
+    if verbose:
+        if unknown_args != []:
+            print(color_text(f"Warning: Unknown args: {unknown_args}", ansi_orange))
+        print(", ".join(f"{key}: {value}" for key, value in args.__dict__.items()))
+
+    if args.fetch_places:
+        fetch_places()
+        if args.directory is None:
+            return
+
+    validate_args(args)
+
+    # The timer and a backlog run by hand would otherwise tag the same photos
+    # twice over, on the one gpu
+    lock = open(os.path.join(work_root(), "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another tagp is already running")
+        return
+
+    places = load_places()
+    if places is None:
+        print(color_text(
+            "Warning: no place names to look locations up in, run with "
+            "--fetch-places to get them. Tagging without locations", ansi_orange))
+
+    images = find_images(args.directory, args.recursive)
+    tags = read_tags(images)
+    todo = [
+        image for image in images
+        if args.force or "XMP-dc:Subject" not in tags.get(image, {})
+    ]
+    # Newest first, so a long backlog makes recent photos searchable soonest
+    todo.sort(key=os.path.getmtime, reverse=True)
+    if args.limit is not None:
+        todo = todo[: args.limit]
+
+    if not todo:
+        print(f"No untagged images in '{args.directory}'")
+        return
+    print(f"Tagging {len(todo)} of {len(images)} images")
+
+    # Once ollama is gone for good there is no point failing every photo left
+    # one after another, so the rest are skipped and wait for the next run
+    stop = threading.Event()
+
+    def attempt(image):
+        if stop.is_set():
+            return image, None, None
+        try:
+            return image, tag(image, tags.get(image, {}), places, args), None
+        except OllamaDown as e:
+            stop.set()
+            return image, None, e
+        except Exception as e:
+            return image, None, e
+
+    tagged = 0
+    skipped = 0
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        for image, result, error in pool.map(attempt, todo):
+            name = os.path.basename(image)
+            if isinstance(error, OllamaDown):
+                print(color_text(f"Error: ollama stopped answering ({error})", ansi_red))
+            elif error is not None:
+                print(color_text(f"Warning: {name} failed ({error})", ansi_orange))
+            elif result is None:
+                skipped += 1
+            else:
+                tagged += 1
+                caption, subjects = result
+                print(f"{name}: {', '.join(subjects)}")
+                if verbose:
+                    print(f"  {caption}")
+
+    print(f"Tagged {tagged}/{len(todo)} images")
+    if skipped:
+        print(color_text(f"Stopped early, {skipped} left for the next run", ansi_orange))
+    if tagged != len(todo):
+        exit(1)
+
+
+if __name__ == "__main__":
+    main()
