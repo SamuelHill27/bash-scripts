@@ -1,17 +1,20 @@
 import argparse
 import base64
+import ctypes
 import fcntl
 import http.client
 import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -31,15 +34,22 @@ region_km = 100
 
 max_keywords = 15
 
-# Ollama here keeps a model loaded for good, and while qwen3.5 is loaded it
-# holds about 7 GB of ram as well as the vram. On a 14 GB machine that left
-# the desktop to be killed for memory, so each request asks for the model to
-# be let go a couple of minutes after the last photo instead
-keep_alive = "2m"
+# The model is qwen4 in llama.cpp, through the qwen4 launcher. Nothing keeps it
+# loaded between runs, so when no server is answering tagp starts one itself,
+# with the vision file and a short context, and shuts it down after the last
+# photo. Loaded it holds most of the vram and about 7 GB of ram, which on a
+# 14 GB machine is not something to leave sitting there all day
+launcher = os.path.expanduser("~/.local/bin/qwen4")
+launcher_args = ("--vision", "--no-files", "--no-think", "--ctx", "8192", "--yes")
 
-# A refused or dropped connection has meant the kernel killing ollama for
-# memory and systemd bringing it back, so it gets this long to return before
-# the run gives up and leaves the rest for the next one
+# Loading reads about 17 GB off the disk, at idle io priority under the timer,
+# so it gets a good while before the run gives up on it
+start_timeout = 600
+
+# A refused or dropped connection means the server has gone, most likely
+# killed for memory. One tagp started itself is not coming back, so that ends
+# the run at once. One started by hand gets this long to be brought back
+# before the run gives up and leaves the rest for the next one
 retry_waits = (30, 60, 120)
 connection_errors = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError)
 
@@ -53,9 +63,9 @@ prompt = (
     'shaped like {"caption": "...", "keywords": ["...", "..."]}'
 )
 
-# Ollama is meant to hold the model to this shape, but with thinking turned off
-# qwen3.5 still wraps it in a markdown fence, so describe cuts the object out
-# of whatever comes back rather than trusting it to be bare json
+# llama.cpp holds the model to this shape with a grammar, but describe still
+# cuts the object out of whatever comes back rather than trusting it to be bare
+# json, as qwen3.5 under ollama once wrapped it in a markdown fence
 reply_schema = {
     "type": "object",
     "properties": {
@@ -83,22 +93,23 @@ def get_args(parser):
         "-m",
         "--model",
         type=str,
-        default="qwen3.5",
-        help="Ollama vision model that looks at each photo (default: qwen3.5)",
+        default="qwen4",
+        help="Model name the server answers to (default: qwen4)",
     )
 
     parser.add_argument(
         "--host",
         type=str,
-        default="http://127.0.0.1:11434",
-        help="Where ollama is listening (default: http://127.0.0.1:11434)",
+        default="http://127.0.0.1:8080",
+        help="Where llama-server is listening, and where qwen4 is started if "
+        "nothing is (default: http://127.0.0.1:8080)",
     )
 
     parser.add_argument(
         "-j",
         "--jobs",
         type=int,
-        # Ollama answers one photo at a time on this gpu, so a second job only
+        # The server answers one photo at a time on this gpu, so a second job only
         # overlaps decoding and writing with the model, worth about a tenth.
         # Memory is the thing in short supply here, so one is the default
         default=1,
@@ -250,7 +261,7 @@ def load_places():
     return Places(directory)
 
 
-def ollama(path, args, body=None):
+def server(path, args, body=None):
     request = urllib.request.Request(
         args.host.rstrip("/") + path,
         data=None if body is None else json.dumps(body).encode(),
@@ -258,6 +269,84 @@ def ollama(path, args, body=None):
     )
     with urllib.request.urlopen(request, timeout=300) as response:
         return json.load(response)
+
+
+def die_with_parent():
+    # Run in the child just before it becomes the launcher. The server ends up
+    # in a scope of its own, outside this process's cgroup, so without this a
+    # tagp that was killed would leave it behind holding the gpu
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+def start_server(args):
+    if not os.access(launcher, os.X_OK):
+        raise RuntimeError(f"there is no {launcher} to start qwen4 with")
+    port = urllib.parse.urlsplit(args.host).port or 8080
+    log_path = os.path.join(work_root(), "qwen4.log")
+    print(f"Starting qwen4 for this run, its output goes to {log_path}")
+    with open(log_path, "w") as log:
+        process = subprocess.Popen(
+            [launcher, *launcher_args, "--port", str(port)],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            # A session of its own, so a ctrl+c meant for tagp only reaches
+            # the server through stop_server
+            start_new_session=True,
+            preexec_fn=die_with_parent,
+        )
+
+    deadline = time.monotonic() + start_timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(f"qwen4 exited while loading, see {log_path}")
+        try:
+            if server("/health", args).get("status") == "ok":
+                return process
+        except connection_errors + (ValueError,):
+            # Refused until it is listening, then a 503 while the model loads
+            pass
+        time.sleep(2)
+
+    stop_server(process)
+    raise RuntimeError(f"qwen4 did not finish loading in {start_timeout} seconds")
+
+
+def stop_server(process):
+    # SIGINT to the whole group, just as ctrl+c would send it, so it reaches
+    # llama.cpp, which shuts down cleanly on it, and not only the launcher,
+    # which waits to drop the model from the page cache after it
+    os.killpg(process.pid, signal.SIGINT)
+    try:
+        process.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def connect(args):
+    # Returns the server tagp started, to be stopped once the run is over, or
+    # None when one was already running, which is left as it was found
+    try:
+        server("/props", args)
+        started = None
+    except connection_errors:
+        started = start_server(args)
+
+    try:
+        props = server("/props", args)
+        if not props.get("modalities", {}).get("vision"):
+            raise RuntimeError(
+                f"the server at {args.host} cannot see images. Restart it with "
+                "qwen4 --vision, or stop it and tagp will start its own")
+        models = [model["id"] for model in server("/v1/models", args)["data"]]
+        if args.model not in models:
+            raise RuntimeError(f"the server at {args.host} has no model called '{args.model}'")
+    except BaseException:
+        if started is not None:
+            stop_server(started)
+        raise
+    return started
 
 
 def validate_args(args):
@@ -275,16 +364,6 @@ def validate_args(args):
         if shutil.which(dependency) is None:
             print(color_text(f"Error: {dependency} is not installed", ansi_red))
             exit(1)
-
-    try:
-        models = [model["name"] for model in ollama("/api/tags", args)["models"]]
-    except Exception as e:
-        print(color_text(f"Error: ollama is not answering at {args.host} ({e})", ansi_red))
-        exit(1)
-
-    if args.model not in models and f"{args.model}:latest" not in models:
-        print(color_text(f"Error: ollama has no model called '{args.model}'", ansi_red))
-        exit(1)
 
 
 def find_images(directory, recursive):
@@ -336,22 +415,30 @@ def describe(image, args):
     with open(image, "rb") as handle:
         picture = base64.b64encode(handle.read()).decode()
 
-    reply = ollama(
-        "/api/chat",
+    reply = server(
+        "/v1/chat/completions",
         args,
         {
             "model": args.model,
-            "stream": False,
+            "temperature": 0.2,
             # Thinking first costs several seconds a photo and adds nothing
-            # to a list of what is in it
-            "think": False,
-            "format": reply_schema,
-            "keep_alive": keep_alive,
-            "options": {"temperature": 0.2},
-            "messages": [{"role": "user", "content": prompt, "images": [picture]}],
+            # to a list of what is in it. Asked for here as well as by the
+            # launcher, for a server started by hand with thinking on
+            "chat_template_kwargs": {"reasoning_effort": "off"},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "photo", "schema": reply_schema},
+            },
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{picture}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
         },
     )
-    text = reply["message"]["content"]
+    text = reply["choices"][0]["message"]["content"]
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end < start:
         raise ValueError(f"the model did not answer in json: {text[:80]!r}")
@@ -362,7 +449,7 @@ def describe(image, args):
     return " ".join(str(content["caption"]).split()), list(keywords)
 
 
-class OllamaDown(Exception):
+class ServerDown(Exception):
     pass
 
 
@@ -373,8 +460,9 @@ def describe_with_retries(image, args):
         try:
             return describe(image, args)
         except connection_errors as e:
-            if not waits:
-                raise OllamaDown(e)
+            gone = args.started is not None and args.started.poll() is not None
+            if gone or not waits:
+                raise ServerDown(e)
             time.sleep(waits.pop(0))
         except (ValueError, KeyError, TypeError):
             # Usually a quote the model forgot to escape. Asking again gets a
@@ -533,8 +621,15 @@ def main():
         return
     print(f"Tagging {len(todo)} of {len(images)} images")
 
-    # Once ollama is gone for good there is no point failing every photo left
-    # one after another, so the rest are skipped and wait for the next run
+    # Only now, so a run with nothing to tag never loads the model at all
+    try:
+        args.started = connect(args)
+    except Exception as e:
+        print(color_text(f"Error: {e}", ansi_red))
+        exit(1)
+
+    # Once the server is gone for good there is no point failing every photo
+    # left one after another, so the rest are skipped and wait for the next run
     stop = threading.Event()
 
     def attempt(image):
@@ -542,7 +637,7 @@ def main():
             return image, None, None
         try:
             return image, tag(image, tags.get(image, {}), places, args), None
-        except OllamaDown as e:
+        except ServerDown as e:
             stop.set()
             return image, None, e
         except Exception as e:
@@ -550,21 +645,26 @@ def main():
 
     tagged = 0
     skipped = 0
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        for image, result, error in pool.map(attempt, todo):
-            name = os.path.basename(image)
-            if isinstance(error, OllamaDown):
-                print(color_text(f"Error: ollama stopped answering ({error})", ansi_red))
-            elif error is not None:
-                print(color_text(f"Warning: {name} failed ({error})", ansi_orange))
-            elif result is None:
-                skipped += 1
-            else:
-                tagged += 1
-                caption, subjects = result
-                print(f"{name}: {', '.join(subjects)}")
-                if verbose:
-                    print(f"  {caption}")
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            for image, result, error in pool.map(attempt, todo):
+                name = os.path.basename(image)
+                if isinstance(error, ServerDown):
+                    print(color_text(f"Error: qwen4 stopped answering ({error})", ansi_red))
+                elif error is not None:
+                    print(color_text(f"Warning: {name} failed ({error})", ansi_orange))
+                elif result is None:
+                    skipped += 1
+                else:
+                    tagged += 1
+                    caption, subjects = result
+                    print(f"{name}: {', '.join(subjects)}")
+                    if verbose:
+                        print(f"  {caption}")
+    finally:
+        if args.started is not None:
+            print("Stopping qwen4")
+            stop_server(args.started)
 
     print(f"Tagged {tagged}/{len(todo)} images")
     if skipped:
