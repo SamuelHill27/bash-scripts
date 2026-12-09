@@ -423,8 +423,11 @@ def describe(image, args):
             "temperature": 0.2,
             # Thinking first costs several seconds a photo and adds nothing
             # to a list of what is in it. Asked for here as well as by the
-            # launcher, for a server started by hand with thinking on
-            "chat_template_kwargs": {"reasoning_effort": "off"},
+            # launcher, for a server started by hand with thinking on. Both
+            # switches, as qwen4's template refuses reasoning_effort off on a
+            # server that has enable_thinking on, and the request's
+            # enable_thinking overrides the server's
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {"name": "photo", "schema": reply_schema},
