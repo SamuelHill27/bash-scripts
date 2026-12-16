@@ -1,4 +1,5 @@
 __pycache__
+*.log
 
 weblink-list.txt
 config.ini
