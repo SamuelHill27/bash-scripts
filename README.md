@@ -2,10 +2,11 @@
 
 A personal collection of scripts for keeping a home media setup running:
 converting and tagging a camera photo library, maintaining music playlists,
-wrapping a couple of systemd services, and waking machines over the network.
+wrapping a couple of systemd services, waking machines over the network, and
+driving a living-room PC from a phone.
 
-Everything here is designed to live in `~/bin` and be run by hand or by a
-user systemd service (see [Automation](#automation)).
+Everything here is designed to live in `~/bin` and be run by hand, by a GNOME
+keyboard shortcut, or by a user systemd service (see [Automation](#automation)).
 
 ## Photo pipeline
 
@@ -45,6 +46,36 @@ Common flags across the converters: `-q/--quantiser` (AV1 quality, default
 | `syncservice` | Short wrapper for `systemctl --user` commands on `syncthing.service`. |
 | `rdp-audio-switch` | While someone is connected through GNOME Desktop Sharing (RDP), sends the PC's sound to a silent virtual output instead of the speakers, switching back on disconnect. Intended to run as an always-on user service. |
 | `wake-host.py` | Sends a Wake-on-LAN magic packet and waits for the machine to become reachable. Per-host config in `~/.config/wake-host/<host>.conf` (`MAC=`, optional `PORT=`); see `wake-host-example/`. |
+
+## TV remote
+
+Controls for a living-room PC (GNOME on Wayland) driven from a phone through
+KDE Connect / GSConnect remote input. The phone sends key combinations, GNOME
+custom shortcuts run these scripts, and the scripts synthesise input through
+Mutter's `org.gnome.Mutter.RemoteDesktop` D-Bus API, so there's no root,
+`ydotool` or extra service.
+
+| Script | What it does |
+| --- | --- |
+| `tv-key` | `back` sends the XF86Back key (browser history back; unlike Alt+Left, a page such as YouTube can't claim it). `slower` / `faster` send Shift+comma / Shift+period, YouTube's playback-speed shortcuts. |
+| `tv-scroll` | `up` / `down` scroll smoothly under the pointer. A tap moves `TAP` pixels; a held key (the phone repeats it about every 50 ms) scrolls at `HOLD_SPEED` pixels per second. The first press starts a small background helper that takes later presses over a socket and exits after 5 s idle. Tune the constants at the top of the script. |
+
+The shortcuts, set as GNOME custom keybindings
+(`org.gnome.settings-daemon.plugins.media-keys`) with each script's absolute
+path:
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+Shift+F6 | `tv-key back` |
+| Ctrl+Shift+F7 | GNOME overview (`org.gnome.shell.keybindings toggle-overview`) |
+| Ctrl+Shift+F8 / F9 / F10 | Mute / volume down / volume up (built-in media keys) |
+| Ctrl+Shift+F11 / F12 | `tv-key slower` / `tv-key faster` |
+| F8 / F9 | `tv-scroll up` / `tv-scroll down` (no modifiers: Ctrl held during a scroll would zoom the browser) |
+
+Two things learned the hard way, both noted in the scripts: Mutter can drop the
+first event of a new session, so each script sends a harmless one first; and on
+a UK layout, sending the `<` / `>` keysyms directly types `z` / `x`, so
+`tv-key` holds Shift and presses comma / period instead.
 
 ## Helpers
 
@@ -86,6 +117,8 @@ journalctl --user -u <service> -n 50
 - `ffmpeg` and `exiftool` for the photo converters and `restoremeta`
 - A GPU with AV1 encoding for `convertp.py`, `convertm.py`, and `webp2avif.py`
 - `yt-dlp` for `addsong`
+- GNOME on Wayland and PyGObject (`python3-gobject`) for `tv-key` and
+  `tv-scroll`
 - A local vision-model server (llama.cpp via the `qwen4` launcher in
   `~/.local/bin`) for `tagp.py`
 
