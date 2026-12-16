@@ -1,0 +1,92 @@
+#!/usr/bin/python3
+"""tv-scroll up|down: smooth wheel scrolling under the pointer, for the TV remote."""
+import os, socket, sys, time
+
+TAP = 50          # pixels for one tap
+HOLD_SPEED = 1000 # pixels per second while held
+REPEAT_GAP = 0.15 # presses closer together than this count as a hold
+                  # (a held phone key repeats every ~0.05s, up to ~0.09s)
+SETTLE = 0.25     # stillness before saying "finished", so Zen adds no momentum
+IDLE = 5          # seconds before the background helper quits
+
+if sys.argv[1:] not in (["up"], ["down"]):
+    sys.exit("usage: tv-scroll up|down")
+word = sys.argv[1].encode()
+addr = f"\0tv-scroll-{os.getuid()}"
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+# Hand the press to a helper that is already running, or become the helper.
+for _ in range(20):
+    try:
+        sock.sendto(word, addr)
+        sys.exit()
+    except ConnectionRefusedError:
+        pass
+    try:
+        sock.bind(addr)
+        break
+    except OSError:
+        time.sleep(0.01)
+else:
+    sys.exit("tv-scroll: could not start")
+
+from gi.repository import Gio, GLib
+
+NAME = "org.gnome.Mutter.RemoteDesktop"
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+def call(path, iface, method, args=None):
+    return bus.call_sync(NAME, path, iface, method, args, None, 0, 5000, None)
+
+session = call("/org/gnome/Mutter/RemoteDesktop", NAME, "CreateSession").unpack()[0]
+
+def send(method, args=None):
+    call(session, NAME + ".Session", method, args)
+
+def wheel(dy, flags=0):
+    send("NotifyPointerAxis", GLib.Variant("(ddu)", (0.0, dy / 2.5, flags)))
+
+send("Start")
+try:
+    time.sleep(0.05)
+    wheel(0.0)  # GNOME can drop the first event of a session
+    left, last, moved, pending, scrolling = 0.0, 0.0, 0.0, word, False
+    while True:
+        now = time.monotonic()
+        while pending:
+            sign = -1 if pending == b"up" else 1
+            gap = now - last
+            step = HOLD_SPEED * gap if gap < REPEAT_GAP else TAP
+            left = (left if left * sign > 0 else 0) + sign * step
+            last = now
+            scrolling = True
+            sock.setblocking(False)
+            try:
+                pending = sock.recv(16)
+            except BlockingIOError:
+                pending = None
+        if left:
+            move = left * 0.18 if abs(left) > 6 else left
+            left -= move
+            wheel(move)
+            moved = time.monotonic()
+        elif scrolling and now - moved >= SETTLE:
+            # Say "finished" once, after the glide has been still for a while.
+            # A finish right after movement makes Zen fling (momentum), and
+            # whether it does depends on timing, so taps came out uneven.
+            wheel(0.0, 1)  # 1 = scrolling finished
+            scrolling = False
+        if left:
+            timeout = 0.012
+        elif scrolling:
+            timeout = max(0.01, SETTLE - (now - moved))
+        else:
+            timeout = max(0.01, IDLE - (now - last))
+        sock.settimeout(timeout)
+        try:
+            pending = sock.recv(16)
+        except TimeoutError:
+            if not left and not scrolling and time.monotonic() - last >= IDLE:
+                break
+finally:
+    send("Stop")

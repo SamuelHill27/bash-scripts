@@ -1,0 +1,120 @@
+#!/usr/bin/python3
+"""tv-key: send a remote-control key to the focused browser window.
+
+Uses GNOME Mutter's session D-Bus API (org.gnome.Mutter.RemoteDesktop) to
+synthesise key presses on Wayland. No root, ydotool or extra services.
+
+  back    XF86Back (browser history back; unlike Alt+Left, pages can't claim it)
+  slower  Shift+comma  ('<', YouTube: decrease playback speed)
+  faster  Shift+period ('>', YouTube: increase playback speed)
+
+Bound as GNOME custom shortcuts: back Ctrl+Shift+F6, slower Ctrl+Shift+F11,
+faster Ctrl+Shift+F12.
+"""
+import fcntl
+import os
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+BUS_NAME = "org.gnome.Mutter.RemoteDesktop"
+RD_PATH = "/org/gnome/Mutter/RemoteDesktop"
+RD_IFACE = "org.gnome.Mutter.RemoteDesktop"
+SESSION_IFACE = "org.gnome.Mutter.RemoteDesktop.Session"
+
+# X keysyms
+SHIFT_L = 0xFFE1
+XF86_BACK = 0x1008FF26
+# Shift+comma / Shift+period give '<' / '>'. Don't send the '<' / '>'
+# keysyms (0x3c / 0x3e): the UK layout also has them on Z / X at the
+# AltGr+Shift level, mutter picks those keys, can't apply that level
+# ("Unhandled level: 3") and a bare z / x comes out.
+COMMA = 0x002C
+PERIOD = 0x002E
+
+KEY_GAP = 0.01        # between key events
+AFTER_START = 0.1     # let the virtual keyboard settle
+BEFORE_STOP = 0.15    # let the last events get delivered
+
+
+class Session:
+    def __init__(self, bus):
+        self.bus = bus
+        self.path = None
+
+    def _call(self, path, iface, method, args=None):
+        return self.bus.call_sync(BUS_NAME, path, iface, method, args, None,
+                                  Gio.DBusCallFlags.NONE, 5000, None)
+
+    def create(self):
+        self.path = self._call(RD_PATH, RD_IFACE, "CreateSession").unpack()[0]
+
+    def start(self):
+        self._call(self.path, SESSION_IFACE, "Start")
+
+    def stop(self):
+        if self.path is None:
+            return
+        try:
+            self._call(self.path, SESSION_IFACE, "Stop")
+        except GLib.Error as e:
+            print(f"tv-key: Stop failed: {e.message}", file=sys.stderr)
+
+    def keysym(self, sym, pressed):
+        self._call(self.path, SESSION_IFACE, "NotifyKeyboardKeysym",
+                   GLib.Variant("(ub)", (sym, pressed)))
+        time.sleep(KEY_GAP)
+
+    def tap(self, sym, *mods):
+        for m in mods:
+            self.keysym(m, True)
+        self.keysym(sym, True)
+        self.keysym(sym, False)
+        for m in reversed(mods):
+            self.keysym(m, False)
+
+
+# (keysym, modifiers held around it)
+ACTIONS = {
+    "back": (XF86_BACK, ()),
+    "slower": (COMMA, (SHIFT_L,)),
+    "faster": (PERIOD, (SHIFT_L,)),
+}
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ACTIONS:
+        names = "|".join(ACTIONS)
+        print(f"usage: {os.path.basename(sys.argv[0])} {names}", file=sys.stderr)
+        return 2
+    sym, mods = ACTIONS[sys.argv[1]]
+
+    # Serialise runs so two quick presses can't interleave keystrokes.
+    # Fall back to a private directory, not a fixed name other users can create in /tmp.
+    lock_dir = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+    lock = open(os.path.join(lock_dir, "tv-key.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    s = Session(bus)
+    try:
+        s.create()
+        s.start()
+        time.sleep(AFTER_START)
+        s.tap(SHIFT_L)  # mutter can drop the first key of a new session
+        s.tap(sym, *mods)
+        time.sleep(BEFORE_STOP)
+    except GLib.Error as e:
+        print(f"tv-key: {e.message}", file=sys.stderr)
+        return 1
+    finally:
+        s.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
