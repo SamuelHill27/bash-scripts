@@ -1,0 +1,4 @@
+MAC=<mac address>
+PORT=3389
+
+NOTE: Filename has to be <hostname>.conf where hostname is that of the device you want to connect to.
