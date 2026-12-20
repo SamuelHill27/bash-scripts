@@ -23,7 +23,7 @@ def get_args(parser):
         "-n",
         "--dry-run",
         action="store_true",
-        help="Show what would be added without writing anything",
+        help="Show what would be added or removed without writing anything",
     )
 
     parser.add_argument(
@@ -68,73 +68,88 @@ def find_playlists(directory):
     return playlists
 
 
-def listed_songs(playlist):
+def read_playlist(playlist):
+    # utf-8-sig drops the byte order mark some editors start a file with, which
+    # would otherwise stick to the first song's name and make it look gone
+    with open(playlist, encoding="utf-8-sig") as file:
+        return [line.rstrip("\n") for line in file]
+
+
+def entry_name(line):
     # Bare file names are what these playlists hold, but a comment, a stray
     # blank line and a path would all be legal m3u, so read the last path
     # segment of anything that is not one of the first two
-    songs = set()
-    with open(playlist, encoding="utf-8") as file:
-        for line in file:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                songs.add(normalise(os.path.basename(line)))
-    return songs
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    return normalise(os.path.basename(line))
 
 
-def find_songs(folder):
-    return sorted(
-        entry.name
-        for entry in os.scandir(folder)
-        if entry.is_file() and entry.name.lower().endswith(audio_exts)
-    )
+def drop_stale(lines, present):
+    kept = []
+    removed = []
+    for line in lines:
+        name = entry_name(line)
+        if name is None or name in present:
+            kept.append(line)
+            continue
+
+        removed.append(line.strip())
+        # An #EXTINF line describes the entry after it, so left behind it would
+        # end up describing whichever song follows instead
+        while kept and kept[-1].strip().startswith("#EXTINF"):
+            kept.pop()
+    return kept, removed
 
 
-def append_songs(playlist, songs):
-    with open(playlist, encoding="utf-8") as file:
-        content = file.read()
-
-    # A playlist whose last line never got its newline would otherwise take the
-    # first new song onto the end of it
-    if content and not content.endswith("\n"):
-        content += "\n"
-
-    content += "".join(f"{song}\n" for song in songs)
-
+def write_playlist(playlist, lines):
     # Write beside the playlist and swap it in, so a run cut short partway
     # through cannot leave a song library's only index of itself truncated
     temp_playlist = f"{playlist}.tmp"
     try:
         with open(temp_playlist, "w", encoding="utf-8") as file:
-            file.write(content)
+            file.writelines(f"{line}\n" for line in lines)
         os.replace(temp_playlist, playlist)
     finally:
         if os.path.isfile(temp_playlist):
             os.remove(temp_playlist)
 
 
-def sync(playlist, args):
+def sync(playlist, dry_run=False):
     folder = os.path.dirname(playlist)
-    listed = listed_songs(playlist)
-    missing = [song for song in find_songs(folder) if normalise(song) not in listed]
+    files = [entry.name for entry in os.scandir(folder) if entry.is_file()]
+    songs = sorted(name for name in files if name.lower().endswith(audio_exts))
 
-    if not missing:
+    # An entry stays as long as the folder holds a file of that name, audio or
+    # not, so a song in a format missing from audio_exts is never dropped
+    present = {normalise(name) for name in files}
+    kept, removed = drop_stale(read_playlist(playlist), present)
+
+    listed = {entry_name(line) for line in kept}
+    missing = [song for song in songs if normalise(song) not in listed]
+
+    name = os.path.basename(playlist)
+    if not removed and not missing:
         if verbose:
-            print(f"{os.path.basename(playlist)} is up to date")
-        return 0
+            print(f"{name} is up to date")
+        return 0, 0
 
+    for entry in removed:
+        print(f"{name} -= {entry}")
     for song in missing:
-        print(f"{os.path.basename(playlist)} += {song}")
+        print(f"{name} += {song}")
 
-    if not args.dry_run:
-        append_songs(playlist, missing)
+    if not dry_run:
+        write_playlist(playlist, kept + missing)
 
-    return len(missing)
+    return len(missing), len(removed)
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=f"{os.path.basename(__file__)} appends any song a folder holds but "
-        "its own m3u playlist does not list to the end of that playlist"
+        "its own m3u playlist does not list to the end of that playlist, and "
+        "removes any entry naming a file the folder no longer holds"
     )
 
     get_args(parser)
@@ -155,17 +170,23 @@ def main():
         return
 
     added = 0
+    removed = 0
     failed = 0
     for playlist in playlists:
         # One unreadable playlist is not a reason to leave the rest of the
         # library unlisted, so carry on and say so at the end
         try:
-            added += sync(playlist, args)
+            playlist_added, playlist_removed = sync(playlist, args.dry_run)
+            added += playlist_added
+            removed += playlist_removed
         except Exception as e:
             print(color_text(f"Warning: {os.path.basename(playlist)} failed ({e})", ansi_orange))
             failed += 1
 
-    print(f"Added {added} songs across {len(playlists) - failed} playlists")
+    print(
+        f"Added {added} and removed {removed} songs "
+        f"across {len(playlists) - failed} playlists"
+    )
     if failed:
         exit(1)
 

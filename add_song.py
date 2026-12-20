@@ -8,6 +8,8 @@ import subprocess
 from mutagen.id3._frames import TIT1, TIT2, TPE1
 from mutagen.mp3 import MP3
 
+import m3update
+
 config = configparser.ConfigParser()
 config.read(os.path.join(os.path.dirname(__file__), "config.ini"))
 
@@ -66,19 +68,29 @@ def get_args(parser):
     )
 
 
-def write_to_m3u(playlist):
-    with open(f"{music_home_dir}/{playlist}/{playlist}.m3u", "w+") as f:
-        for file in glob.glob(
-            os.path.join(f"{music_home_dir}/{playlist}", f"*{audio_ext}")
-        ):
-            f.write(f"{os.path.basename(file)}\n")
+def in_library_root(folder):
+    return os.path.normpath(folder) == os.path.normpath(music_home_dir)
+
+
+def update_playlist(folder):
+    # Hand the folder to m3update rather than rewriting its playlist from a
+    # directory listing, which loses the playlist's order and every song that
+    # is not an mp3. It only adds the songs the playlist is missing and drops
+    # the entries whose file is gone, the same as its daily run
+    playlist = os.path.join(folder, f"{os.path.basename(folder)}.m3u")
+    if not os.path.isfile(playlist):
+        open(playlist, "a", encoding="utf-8").close()
+    m3update.sync(playlist)
 
 
 def remove_song(target_name):
-    search_path = os.path.join(music_home_dir, "**", f"{target_name}{audio_ext}")
+    # Song titles often carry brackets, which glob would read as a pattern
+    search_path = os.path.join(
+        glob.escape(music_home_dir), "**", glob.escape(f"{target_name}{audio_ext}")
+    )
     song_paths = glob.glob(search_path, recursive=True)
 
-    if song_paths is None:
+    if not song_paths:
         print(
             color_text(
                 f"Error: Song '{target_name}' not found in any playlist", ansi_red
@@ -88,10 +100,11 @@ def remove_song(target_name):
 
     os.remove(song_paths[0])
 
+    folder = os.path.dirname(song_paths[0])
     playlist = "music library"
-    if os.path.dirname(song_paths[0]) != music_home_dir:
-        playlist = os.path.basename(os.path.dirname(song_paths[0]))
-        write_to_m3u(playlist)
+    if not in_library_root(folder):
+        playlist = os.path.basename(folder)
+        update_playlist(folder)
 
     print(f"Removed '{target_name}' from {playlist}")
 
@@ -324,8 +337,9 @@ def main():
     song_name = os.path.basename(most_recent_mp3_file).rsplit(".", 1)[0]
     print(f'"{song_name}" added to {args.playlist}')
 
-    if args.playlist != music_home_dir:
-        write_to_m3u(args.playlist)
+    folder = os.path.dirname(most_recent_mp3_file)
+    if not in_library_root(folder):
+        update_playlist(folder)
 
 
 if __name__ == "__main__":

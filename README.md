@@ -33,7 +33,7 @@ Common flags across the converters: `-q/--quantiser` (AV1 quality, default
 | Script | What it does |
 | --- | --- |
 | `addsong` / `add_song.py` | Downloads a YouTube song as an mp3 into the music library, tags it, and adds it to a playlist's `.m3u`. The wrapper installs `mutagen` if missing. Supports `--list`, `--remove`, `--check`, and `--find`. |
-| `m3update.py` | Appends any song a folder holds but its playlist doesn't mention, across the whole library. Handles accent-composed vs decomposed filenames so synced songs aren't added twice. |
+| `m3update.py` | Keeps each folder's playlist in step with the folder, across the whole library: appends songs the playlist doesn't mention and removes entries for files that are gone. Handles accent-composed vs decomposed filenames so synced songs aren't added twice or dropped. |
 
 `add_song.py` reads its settings from `config.ini` (see below) and needs
 `yt-dlp` and `mutagen`.
