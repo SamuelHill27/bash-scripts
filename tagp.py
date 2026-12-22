@@ -609,6 +609,12 @@ def main():
             "--fetch-places to get them. Tagging without locations", ansi_orange))
 
     images = find_images(args.directory, args.recursive)
+    # An empty file has nothing to tag and would fail every night, failing the
+    # whole service with it, so it is named once a run and otherwise left alone
+    empty = [image for image in images if os.path.getsize(image) == 0]
+    for image in empty:
+        print(color_text(f"Warning: skipping {os.path.basename(image)}, the file is empty", ansi_orange))
+    images = [image for image in images if image not in empty]
     tags = read_tags(images)
     todo = [
         image for image in images
