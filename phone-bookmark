@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Point the "Phone" bookmark in the Files sidebar at the phone's internal
+# storage over sftp://, using whatever host and port GSConnect mounted it on.
+#
+# GSConnect keeps $XDG_RUNTIME_DIR/gsconnect/by-name/<device> linked to the
+# current mount, but a file:// bookmark through that link makes Files treat
+# the phone as local and count/thumbnail everything over Wi-Fi. An sftp://
+# bookmark is fast, but the port changes on every connection, so this rewrites
+# it. Run by phone-bookmark.path whenever that link changes.
+#
+# Usage: phone-bookmark <device-name> [label]
+# device-name is the phone's name in GSConnect; label defaults to "Phone"
+set -euo pipefail
+
+device="${1:?usage: phone-bookmark <device-name> [label]}"
+label="${2:-Phone}"
+storage="/storage/emulated/0"
+bookmarks="${XDG_CONFIG_HOME:-$HOME/.config}/gtk-3.0/bookmarks"
+link="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gsconnect/by-name/$device"
+
+# The link's target looks like $XDG_RUNTIME_DIR/gvfs/sftp:host=<ip>,port=<port>
+target="$(readlink "$link" 2>/dev/null || true)"
+if [[ ! "$target" =~ sftp:host=([^,]+),port=([0-9]+)$ ]]; then
+    # Not mounted (or not mounted yet): leave the last bookmark in place
+    echo "No GSConnect mount for $device; bookmark left as it is"
+    exit 0
+fi
+host="${BASH_REMATCH[1]}"
+port="${BASH_REMATCH[2]}"
+[[ "$host" == *:* ]] && host="[$host]"   # IPv6 needs brackets in a URI
+line="sftp://$host:$port$storage $label"
+
+mkdir -p "$(dirname "$bookmarks")"
+touch "$bookmarks"
+if grep -qxF "$line" "$bookmarks"; then
+    exit 0
+fi
+
+# Replace the line with this label (keeping its place in the sidebar), or
+# add it at the end if there isn't one yet
+tmp="$(mktemp "$bookmarks.XXXXXX")"
+# (each line is "URI label", and a URI has no spaces)
+awk -v label="$label" -v line="$line" '
+    index($0, " ") && substr($0, index($0, " ") + 1) == label { print line; done = 1; next }
+    { print }
+    END { if (!done) print line }
+' "$bookmarks" > "$tmp"
+mv "$tmp" "$bookmarks"
+echo "Phone bookmark now $line"

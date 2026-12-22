@@ -33,6 +33,7 @@ Common flags across the converters: `-q/--quantiser` (AV1 quality, default
 | Script | What it does |
 | --- | --- |
 | `addsong` / `add_song.py` | Downloads a YouTube song as an mp3 into the music library, tags it, and adds it to a playlist's `.m3u`. The wrapper installs `mutagen` if missing. Supports `--list`, `--remove`, `--check`, and `--find`. |
+| `tagsong.py` | Tags new songs in the library by the library's own rules file with a local model: searches the web through a local SearXNG, reads the best few pages, and asks qwen4 (in llama.cpp, with no tools) for every field as json. Writes ID3v2.4 tags, marks which fields were guessed, gives the song a permanent ID, moves it out of an Inbox folder into the folder it belongs in, and updates the folder's m3u. Starts and stops its own qwen4 and SearXNG. `-n` shows what it would write. |
 | `m3update.py` | Keeps each folder's playlist in step with the folder, across the whole library: appends songs the playlist doesn't mention and removes entries for files that are gone. Handles accent-composed vs decomposed filenames so synced songs aren't added twice or dropped. |
 
 `add_song.py` reads its settings from `config.ini` (see below) and needs
@@ -99,17 +100,92 @@ a UK layout, sending the `<` / `>` keysyms directly types `z` / `x`, so
 
 ## Automation
 
-`systemd-services.txt` documents which scripts run under user systemd
-services and timers (unit files in `~/.config/systemd/user/`): a daily
-camera-conversion service running `convertp.py` → `convertm.py` → `tagp.py`,
-a daily playlist sync running `m3update.py`, and an always-on
-`rdp-audio-switch` service. Useful checks:
+Some scripts run under user systemd services. The unit files live in
+`~/.config/systemd/user/`, and since they are user units they need no root
+and only run while I'm logged in. Every timer has `Persistent=true` and
+`RandomizedDelaySec=15m`, so if the machine was off or logged out when a run
+was due, it happens on the next login instead.
+
+| Script | Service | When it runs |
+| --- | --- | --- |
+| `convertp.py` | `convert-camera` | Daily (`convert-camera.timer`), on `~/Camera` |
+| `convertm.py` | `convert-camera` | After `convertp.py`, even if that failed |
+| `tagp.py` | `convert-camera` | Last, after `convertm.py` |
+| `m3update.py` | `sync-playlists` | Daily (`sync-playlists.timer`), on `~/Music/Songs` |
+| `tagsong.py` | `tag-songs` | Daily at 04:00 (`tag-songs.timer`), on `~/Music/Songs` |
+| `rdp-audio-switch` | `rdp-audio-switch` | Always, from login |
+| `phone-bookmark` | `phone-bookmark` | When GSConnect mounts the phone (`phone-bookmark.path`) |
+
+### convert-camera
+
+Shrinks the Syncthing photo/video dump in `~/Camera`, then tags the photos.
+
+- One service with three `ExecStart=` lines rather than separate timers,
+  because all three use the GPU and would contend for it.
+- The `-` prefix on the `convertp.py` line makes systemd ignore its exit code,
+  so one photo the encoder rejects (e.g. an oversized panorama) doesn't stop
+  `convertm.py` from running. Rejected files are listed in the journal.
+- `tagp.py` starts qwen4 (llama.cpp) for the run and shuts it down after. It
+  tags whatever is still untagged, so a missed day is caught up on the next.
+- `Nice=10`, `IOSchedulingClass=idle`, and `OOMScoreAdjust=500`: if memory runs
+  out, the kernel kills this rather than the desktop. Every step picks up where
+  it left off on the next run.
+
+### sync-playlists
+
+Runs `m3update.py` on `~/Music/Songs`: appends new songs to each folder's own
+`<folder>.m3u`, leaves cross-folder playlists (`Night.m3u`, etc.) alone, and
+doesn't reorder existing lines. Sandboxed with `ProtectSystem=strict`,
+`ProtectHome=read-only`, `ReadWritePaths=~/Music/Songs`, and
+`PrivateNetwork=true`.
+
+### tag-songs
+
+Runs `tagsong.py` on `~/Music/Songs` by the rules in
+`~/Music/Songs/.cleanup/metadata-rules.md`, using qwen4. Scheduled at 04:00,
+well after the midnight photo run, since both load qwen4 and can't fit in
+memory together. Exit code 75 (qwen4 had no room to start) counts as success
+(`SuccessExitStatus=75`); untouched songs are retried the next day. Same
+`OOMScoreAdjust=500` reasoning as above.
+
+### rdp-audio-switch
+
+Always-on service that silences the PC speakers while a GNOME Desktop Sharing
+(RDP) client is connected. Restarts on failure.
+
+### phone-bookmark
+
+Keeps the **Phone** bookmark in the Files sidebar pointing at the phone's
+internal storage as `sftp://<host>:<port>/storage/emulated/0`. GSConnect
+mounts the phone on a new port (1739–1764) each time, and its IP changes
+between networks, so a fixed `sftp://` bookmark goes stale. GSConnect does keep
+`$XDG_RUNTIME_DIR/gsconnect/by-name/<device>` linked to the current mount,
+but a `file://` bookmark through that link is slow: Files treats it as local,
+so it counts items and makes thumbnails over Wi-Fi.
+
+`phone-bookmark.path` watches that `by-name/` directory (`PathChanged=`) and
+runs the script when GSConnect replaces the link. The script reads the host
+and port from the link, rewrites the line labelled `Phone` in
+`~/.config/gtk-3.0/bookmarks` in place, and does nothing if the phone isn't
+mounted. GSConnect's own `automount` setting (on by default) is what mounts the
+phone when it connects; the bookmark can't mount it itself, since the phone
+only starts its SFTP server when GSConnect asks.
+
+`httpservice` and `syncservice` aren't run by a service; they're wrappers
+around `systemctl` for `httpd.service` and `syncthing.service`.
+
+### Commands
 
 ```bash
-systemctl --user list-timers
-systemctl --user status <service>
-journalctl --user -u <service> -n 50
+systemctl --user list-timers --all        # next/last run of each timer
+systemctl --user status <service>         # is it running / did it fail
+journalctl --user -u <service> -n 50      # recent log output
+systemctl --user cat <service>            # show the unit file
+systemctl --user daemon-reload            # after editing a unit
 ```
+
+The `LAST` column of `list-timers` only counts timer-triggered runs, not
+manual `systemctl --user start`s.
 
 ## Requirements
 
