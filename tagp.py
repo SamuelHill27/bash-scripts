@@ -46,6 +46,10 @@ launcher_args = ("--vision", "--no-files", "--no-think", "--ctx", "8192", "--yes
 # so it gets a good while before the run gives up on it
 start_timeout = 600
 
+# The launcher exits with this when its memory check finds the model won't fit
+# next to what's already running, rather than pushing the desktop into swap
+memory_check_failed = 3
+
 # A refused or dropped connection means the server has gone, most likely
 # killed for memory. One tagp started itself is not coming back, so that ends
 # the run at once. One started by hand gets this long to be brought back
@@ -278,6 +282,30 @@ def die_with_parent():
     ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
 
 
+def memory_shortfall(log_path):
+    # The launcher's memory check refused to start, and its log says what was
+    # short: the indented lines under "not enough memory", such as
+    # "RAM: needs 6.4 GiB, 3.1 GiB free". Put them in the error itself, so the
+    # journal says why without opening the log
+    try:
+        with open(log_path) as log:
+            lines = log.read().splitlines()
+    except OSError:
+        lines = []
+    start = next((i for i, line in enumerate(lines) if "not enough memory" in line), None)
+    details = []
+    if start is not None:
+        for line in lines[start + 1:]:
+            if not line.startswith("  "):
+                break
+            line = line.strip()
+            if not line.startswith("Close something"):  # advice meant for a terminal
+                details.append(line)
+    reason = "; ".join(details) or f"see {log_path}"
+    return (f"not enough memory to start qwen4 ({reason}). Nothing was tagged; "
+            "untagged images are picked up on the next run")
+
+
 def start_server(args):
     if not os.access(launcher, os.X_OK):
         raise RuntimeError(f"there is no {launcher} to start qwen4 with")
@@ -299,6 +327,8 @@ def start_server(args):
     deadline = time.monotonic() + start_timeout
     while time.monotonic() < deadline:
         if process.poll() is not None:
+            if process.returncode == memory_check_failed:
+                raise RuntimeError(memory_shortfall(log_path))
             raise RuntimeError(f"qwen4 exited while loading, see {log_path}")
         try:
             if server("/health", args).get("status") == "ok":
