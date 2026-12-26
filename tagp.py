@@ -1,23 +1,21 @@
 import argparse
 import base64
-import ctypes
 import fcntl
-import http.client
 import json
 import math
 import os
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
 import time
 import unicodedata
-import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+
+import qwen4job
 
 image_exts = (".avif", ".jpg", ".jpeg", ".webp", ".png", ".heic")
 
@@ -39,23 +37,20 @@ max_keywords = 15
 # with the vision file and a short context, and shuts it down after the last
 # photo. Loaded it holds most of the vram and about 7 GB of ram, which on a
 # 14 GB machine is not something to leave sitting there all day
-launcher = os.path.expanduser("~/.local/bin/qwen4")
+# Starting and stopping it is qwen4job.py's, shared with tagsong.py
 launcher_args = ("--vision", "--no-files", "--no-think", "--ctx", "8192", "--yes")
 
 # Loading reads about 17 GB off the disk, at idle io priority under the timer,
 # so it gets a good while before the run gives up on it
 start_timeout = 600
 
-# The launcher exits with this when its memory check finds the model won't fit
-# next to what's already running, rather than pushing the desktop into swap
-memory_check_failed = 3
 
 # A refused or dropped connection means the server has gone, most likely
 # killed for memory. One tagp started itself is not coming back, so that ends
 # the run at once. One started by hand gets this long to be brought back
 # before the run gives up and leaves the rest for the next one
 retry_waits = (30, 60, 120)
-connection_errors = (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError)
+connection_errors = qwen4job.connection_errors
 
 prompt = (
     "Index this photo for a photo library search. caption: one plain sentence "
@@ -275,83 +270,15 @@ def server(path, args, body=None):
         return json.load(response)
 
 
-def die_with_parent():
-    # Run in the child just before it becomes the launcher. The server ends up
-    # in a scope of its own, outside this process's cgroup, so without this a
-    # tagp that was killed would leave it behind holding the gpu
-    ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-
-
-def memory_shortfall(log_path):
-    # The launcher's memory check refused to start, and its log says what was
-    # short: the indented lines under "not enough memory", such as
-    # "RAM: needs 6.4 GiB, 3.1 GiB free". Put them in the error itself, so the
-    # journal says why without opening the log
-    try:
-        with open(log_path) as log:
-            lines = log.read().splitlines()
-    except OSError:
-        lines = []
-    start = next((i for i, line in enumerate(lines) if "not enough memory" in line), None)
-    details = []
-    if start is not None:
-        for line in lines[start + 1:]:
-            if not line.startswith("  "):
-                break
-            line = line.strip()
-            if not line.startswith("Close something"):  # advice meant for a terminal
-                details.append(line)
-    reason = "; ".join(details) or f"see {log_path}"
-    return (f"not enough memory to start qwen4 ({reason}). Nothing was tagged; "
-            "untagged images are picked up on the next run")
-
-
 def start_server(args):
-    if not os.access(launcher, os.X_OK):
-        raise RuntimeError(f"there is no {launcher} to start qwen4 with")
-    port = urllib.parse.urlsplit(args.host).port or 8080
-    log_path = os.path.join(work_root(), "qwen4.log")
-    print(f"Starting qwen4 for this run, its output goes to {log_path}")
-    with open(log_path, "w") as log:
-        process = subprocess.Popen(
-            [launcher, *launcher_args, "--port", str(port)],
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            # A session of its own, so a ctrl+c meant for tagp only reaches
-            # the server through stop_server
-            start_new_session=True,
-            preexec_fn=die_with_parent,
-        )
-
-    deadline = time.monotonic() + start_timeout
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            if process.returncode == memory_check_failed:
-                raise RuntimeError(memory_shortfall(log_path))
-            raise RuntimeError(f"qwen4 exited while loading, see {log_path}")
-        try:
-            if server("/health", args).get("status") == "ok":
-                return process
-        except connection_errors + (ValueError,):
-            # Refused until it is listening, then a 503 while the model loads
-            pass
-        time.sleep(2)
-
-    stop_server(process)
-    raise RuntimeError(f"qwen4 did not finish loading in {start_timeout} seconds")
-
-
-def stop_server(process):
-    # SIGINT to the whole group, just as ctrl+c would send it, so it reaches
-    # llama.cpp, which shuts down cleanly on it, and not only the launcher,
-    # which waits to drop the model from the page cache after it
-    os.killpg(process.pid, signal.SIGINT)
     try:
-        process.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+        return qwen4job.start(args.host, launcher_args, os.path.join(work_root(), "qwen4.log"), start_timeout)
+    except qwen4job.NotEnoughMemory as error:
+        raise RuntimeError(f"not enough memory to start qwen4 ({error}). Nothing was tagged; "
+                           "untagged images are picked up on the next run")
+
+
+stop_server = qwen4job.stop
 
 
 def connect(args):
