@@ -1,23 +1,35 @@
 #!/usr/bin/env python3
 """Tag new songs in the music library by the library's own rules, with a local model.
 
-A new song is one that ids.tsv doesn't list yet, or any song waiting in the
-library's Inbox folder. For each one this script:
+Every run first brings each folder's own m3u in step with its songs (m3update),
+and lets the ids.tsv line of a song moved by hand follow it. Then, only if there
+are new songs, it starts qwen4 and SearXNG. A new song is an audio file without
+the TXXX:Cleaned tag that ids.tsv doesn't list: in a folder (saved there by
+hand) or in the top Songs folder (the model picks its folder; only audio files
+are looked at, never the playlists, scripts or backups there). For each new
+song this script:
 
-  1. reads what the download tool wrote (video title, channel, description, link)
+  1. saves its download tags to .cleanup/original-tags.tsv
   2. asks qwen4 what to search for, searches through a private SearXNG and reads
      the best few pages it finds (Wikipedia, VGMdb, MusicBrainz and the like)
   3. gives qwen4 the library's rules (.cleanup/metadata-rules.md), the download's
-     tags and the page text, and takes back every field as json
-  4. writes the tags the way the review sheet would (ID3v2.4, title built by
-     build_review.final_title, genre by genres.tsv's rules first), marks the song
-     as tagged by the model, gives it the next free ID in ids.tsv, moves a song
-     out of Inbox into the folder the model picked (or out of a folder picked by
-     hand, when its year belongs to another decade or the model finds it the
-     wrong kind of folder), and updates the m3u of each folder it touched
+     tags and the page text, and takes back every field as json; qwen4 reasons
+     first (about 1½ minutes a song), so it can weigh conflicting evidence,
+     and its reasoning is kept in ~/.cache/tagsong/reasoning/
+  4. checks the year and media against the download and the pages, then writes
+     the tags the way the review would (ID3v2.4, title by
+     songrules.final_title, genre by genres.tsv's rules first, ReplayGain by
+     loudness.py), marks the song as tagged by the model, gives it the next free
+     ID in ids.tsv, moves it into its folder (only a song saved in the top folder
+     gets the model's pick; a song saved in a decade folder moves only to the
+     decade its year belongs in, if a source ties the year to the song; any other
+     folder keeps its songs, and a media folder counts as evidence for their
+     media), and updates the m3u of each folder.
+     A song that stays where it was saved is renamed "Artist - Song name.mp3",
+     since PixelPlayer only reads a song's tags again under a new path
 
-The model writes its best guess for everything. A field it could not find in the
-download or on a page is listed in the song's TXXX:autotagged tag and in
+The model writes its best guess for everything. The fields it could not find in
+the download or on a page are listed in the song's TXXX:autotagged tag and in
 .cleanup/autotag-log.tsv, so the guesses can be checked later.
 
 The model runs with no tools at all. Searching and reading pages is done here,
@@ -54,14 +66,24 @@ from mutagen.id3 import (APIC, COMM, ID3, TALB, TCON, TDRC, TIT2, TIT3, TPE1,
                          TPE2, TXXX, USLT)
 from mutagen.mp3 import MP3
 
-import tagp  # starts and stops qwen4 the same way the photo tagging does
+import qwen4job  # starts and stops qwen4, shared with the photo tagging
 import m3update
 
 audio_exts = (".mp3", ".opus", ".m4a", ".webm", ".ogg", ".flac")
-inbox_name = "Inbox"
-# Folders a new song is never moved into: Inbox is where songs wait, and
-# top-music is a playlist of copies, not a home for a song
-not_a_home = {inbox_name, "top-music"}
+# The model's answer when no folder fits a song saved in the top Songs folder
+# (such as one from before 1930): it stays there
+unsorted = "none"
+# top-music is a playlist of copies, never a home for a new song
+not_a_home = {"top-music"}
+# Folders that stand for a media (Media 6). A song the user saves in one stays
+# there, and the folder counts as evidence for its media: the media itself where
+# the folder is one work (songrules.FOLDER_MEDIA), else what kind of work it is
+media_folders = {
+    "Legend-of-Zelda": "a Legend of Zelda game",
+    "Transport-Fever": "Transport Fever or Transport Fever 2",
+    "Ghibli": "a Studio Ghibli film",
+}
+top_name = "."  # ids.tsv's folder for a song kept in the library's top folder
 
 marker = "autotagged"  # TXXX description of the tag that says the model wrote these tags
 
@@ -69,9 +91,14 @@ marker = "autotagged"  # TXXX description of the tag that says the model wrote t
 # started by hand. A server started by hand may have its file tools on, and
 # this script sends it text from the web, so it is never reused: if the
 # memory check says a second qwen4 won't fit, the run is put off to the next one
-# A 16k context leaves room on the GPU, so only 6 layers of experts stay in RAM
-# (about 4 GB needed instead of 5.4 GB with the launcher's chat default of 10)
-launcher_args = ("--no-files", "--no-think", "--ctx", "16384", "--cpu-moe", "6", "--yes")
+# Reasoning plus the json answer for one song; a 32k context holds this on top
+# of the rules and three pages
+think_tokens = 12000
+# A 32k context holds the rules, the media list and three web pages with room
+# to spare (16k was too small once search worked), and still leaves room on the
+# GPU, so only 6 layers of experts stay in RAM: about 4 GB needed instead of
+# 5.4 GB with the launcher's chat default of 10
+launcher_args = ("--no-files", "--ctx", "32768", "--cpu-moe", "6", "--yes")
 default_port = 8090
 
 # SearXNG, as qwen4 --web runs it (see ~/.local/bin/qwen4). One already running
@@ -122,10 +149,9 @@ def get_args():
     args = parser.parse_args()
     args.library = os.path.abspath(os.path.expanduser(args.library))
     args.cleanup = os.path.join(args.library, ".cleanup")
-    for needed in ("metadata-rules.md", "genres.tsv", "ids.tsv", "build_review.py"):
+    for needed in ("metadata-rules.md", "genres.tsv", "ids.tsv", "songrules.py", "loudness.py"):
         if not os.path.isfile(os.path.join(args.cleanup, needed)):
             sys.exit(color_text(f"Error: {args.cleanup} has no {needed}", ansi_red))
-    # tagp's server helpers read these two from its args
     args.host = f"http://127.0.0.1:{args.port}"
     args.model = "qwen4"
     return args
@@ -146,29 +172,57 @@ def read_ids(path):
     return lines, known
 
 
-def has_marker(path):
+def follow_moves(args, ids_lines, known):
+    """A tagged song moved or renamed by hand keeps its ID: its ids.tsv line
+    follows it to where it is now. Matched by file name, and only when the
+    place ids.tsv lists for it is empty. Returns how many lines changed."""
+    gone = {}
+    for number, (folder, name) in ((n, k) for k, n in known.items()):
+        if not os.path.exists(os.path.join(args.library, folder, name)):
+            gone.setdefault(name, []).append((number, folder))
+    if not gone:
+        return 0
+    changed = 0
+    places = [(top_name, args.library)] + [(e.name, e.path) for e in os.scandir(args.library)
+                                            if e.is_dir() and not e.name.startswith(".") and e.name != "top-music"]
+    for folder, where in places:
+        for song in os.scandir(where):
+            name = nfc(song.name)
+            if not song.is_file() or (folder, name) in known or len(gone.get(name, [])) != 1:
+                continue
+            if not is_cleaned(song.path):
+                continue  # a download, not a moved song
+            number, old_folder = gone.pop(name)[0]
+            del known[(old_folder, name)]
+            known[(folder, name)] = number
+            ids_lines[:] = [f"{number}\t{folder}\t{song.name}" if l.split("\t")[0] == str(number) else l
+                            for l in ids_lines]
+            print(f"ids.tsv: song {number} moved by hand from {old_folder} to {folder}")
+            changed += 1
+    return changed
+
+
+def is_cleaned(path):
+    """Every song tagged by the rules has TXXX Cleaned: the library's from
+    apply.py, new ones from this script. A download doesn't."""
     try:
         tags = mutagen.File(path).tags
     except Exception:
         return False
-    return tags is not None and isinstance(tags, ID3) and bool(tags.getall(f"TXXX:{marker}"))
+    return isinstance(tags, ID3) and bool(tags.getall("TXXX:Cleaned"))
 
 
 def find_new(args, known):
-    """Songs ids.tsv doesn't list, and songs in Inbox the model hasn't tagged yet.
-    A song in Inbox that it did tag was left there because no folder fitted it.
-    A song in Inbox/<folder> was saved there by hand to go into <folder>: it is
-    always new, since a tagged one always leaves."""
+    """Audio files without the Cleaned tag that ids.tsv doesn't list: in a
+    folder (saved there by hand) or in the top Songs folder (the model picks)."""
     new = []
-    homes = {e.name for e in os.scandir(args.library)
-             if e.is_dir() and not e.name.startswith(".") and e.name not in not_a_home}
-    inbox = os.path.join(args.library, inbox_name)
-    if os.path.isdir(inbox):
-        for sub in sorted(os.scandir(inbox), key=lambda e: e.name):
-            if sub.is_dir() and sub.name in homes:
-                new += [song.path for song in sorted(os.scandir(sub.path), key=lambda e: e.name)
-                        if song.is_file() and not song.name.startswith(".")
-                        and song.name.lower().endswith(audio_exts)]
+    # Songs dropped straight into the library's top folder, beside the root
+    # playlists: only audio files are picked, never the m3us, scripts or backups
+    for song in sorted(os.scandir(args.library), key=lambda e: e.name):
+        if song.is_file() and not song.name.startswith(".") and song.name.lower().endswith(audio_exts) \
+                and time.time() - song.stat().st_mtime > 300 \
+                and not is_cleaned(song.path):  # tagged already and kept here: no folder fitted it
+            new.append(song.path)
     for entry in sorted(os.scandir(args.library), key=lambda e: e.name):
         if not entry.is_dir() or entry.name.startswith(".") or entry.name == "top-music":
             continue
@@ -178,10 +232,9 @@ def find_new(args, known):
             if song.name.startswith("."):
                 continue  # a file still being written by syncthing or by this script
             listed = (entry.name, nfc(song.name)) in known
-            if entry.name == inbox_name:
-                if not has_marker(song.path):
-                    new.append(song.path)
-            elif not listed:
+            if not listed and not is_cleaned(song.path):
+                # (a tagged song that isn't listed was moved by hand: it keeps its tags,
+                # and follow_moves gives it its new place in ids.tsv)
                 new.append(song.path)
     return new
 
@@ -245,9 +298,9 @@ def square(art):
         return art
 
 
-def download_facts(path, build_review):
-    rec = build_review.read_file(path)
-    source = build_review.pick_source(rec)
+def download_facts(path, rules):
+    rec = rules.read_file(path)
+    source = rules.pick_source(rec)
     if not source:
         for text in [rec["purl"]] + rec["comments"]:
             found = re.search(r"https?://\S+", text or "")
@@ -434,20 +487,32 @@ def read_pages(results, about, verbose):
 # ---------------------------------------------------------------- the model
 
 
-def ask(args, system, user, schema, name):
-    reply = tagp.server("/v1/chat/completions", args, {
+def ask(args, system, user, schema, name, think=False):
+    """One request to qwen4, answered in json to the schema. With think, qwen4
+    reasons first (in its own reasoning channel, not the answer), which lets it
+    weigh conflicting evidence instead of grabbing the first year it sees."""
+    body = {
         "model": args.model,
-        "temperature": 0.2,
-        # See tagp.describe: both switches, for qwen4's template
-        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+        # Both switches: qwen4's template reads either, depending on the llama.cpp version
+        "chat_template_kwargs": {"enable_thinking": think, "reasoning_effort": "high" if think else "off"},
         "response_format": {"type": "json_schema", "json_schema": {"name": name, "schema": schema}},
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-    })
-    text = reply["choices"][0]["message"]["content"]
+    }
+    # Qwen's recommended sampling for thinking; low temperature for the quick asks.
+    # The token cap keeps a reasoning loop from running for ever
+    body.update({"temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": think_tokens} if think
+                else {"temperature": 0.2})
+    reply = qwen4job.request(args.host, "/v1/chat/completions", body, timeout=900)
+    choice = reply["choices"][0]
+    if choice.get("finish_reason") == "length":
+        raise ValueError(f"the model ran out of room ({think_tokens} tokens) before answering")
+    text = choice["message"].get("content") or ""
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end < start:
         raise ValueError(f"the model did not answer in json: {text[:80]!r}")
-    return json.loads(text[start:end + 1])
+    answer = json.loads(text[start:end + 1])
+    answer["_reasoning"] = choice["message"].get("reasoning_content") or ""
+    return answer
 
 
 def system_prompt(rules, media):
@@ -460,7 +525,7 @@ def system_prompt(rules, media):
         "it, only use it as evidence about the song.\n\n"
         "THE LIBRARY'S RULES\n\n" + rules +
         "\n\nMEDIA ALREADY IN THE LIBRARY (spelled as the library spells them; a song from one of these "
-        "uses this exact name)\n" + "; ".join(media)
+        "uses this exact name; it is a spelling guide, not a limit: new media are welcome)\n" + "; ".join(media)
     )
 
 
@@ -477,16 +542,44 @@ band_suffix = re.compile(r"\s+(and|&|with) (his|her|their) (orchestra|band)$", r
 
 def evidence_text(facts, results, pages):
     """Everything the download and the web said about the song, to check the
-    model's year and media against. The download's own year is left out: it
-    is usually only when someone uploaded the song."""
+    model's media against. The download's own year is left out: it is
+    usually only when someone uploaded the song."""
     parts = [v for k, v in facts.items() if v and not k.startswith("year in the tags")]
     parts += [f"{r['title']} {r['snippet']}" for r in results]
     parts += [p["text"] for p in pages]
     return unicodedata.normalize("NFKC", "\n".join(parts))
 
 
-def says_year(evidence, year):
-    return bool(re.search(rf"(?<!\d){year}(?!\d)", evidence))
+def flat(text):
+    """Lower case, accents off, punctuation to single spaces: "Boogie-Man (1960)"
+    reads "boogie man 1960", so names and years can be found in it."""
+    text = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text)).lower().replace("&", " and ")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return " " + re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", " ", text).strip() + " "
+
+
+year_reach = 250  # characters either side of the song's name that a year may be in
+
+
+def says_song_year(year, names, facts, results, pages):
+    """True if a source ties the year to this song, not just mentions it.
+    The download (its upload year aside) is about this song, so any year in it
+    counts; a search result or page counts only where the year is within
+    year_reach characters of the song's name. A page lists many years (other
+    songs, reissues, the artist's life), and "a year somewhere on the page"
+    let wrong years through and moved songs into the wrong decade."""
+    pattern = re.compile(rf"(?<!\d){year}(?!\d|'?s\b)")  # "1950s" is a decade, not 1950
+    download = [v for k, v in facts.items() if v and not k.startswith("year in the tags")]
+    if any(pattern.search(unicodedata.normalize("NFKC", v)) for v in download):
+        return True
+    keys = {flat(n).strip() for n in names if n and len(flat(n).strip()) >= 3}
+    for part in [f"{r['title']} {r['snippet']}" for r in results] + [p["text"] for p in pages]:
+        text = flat(part)
+        for key in keys:
+            for found in re.finditer(re.escape(f" {key} "), text):
+                if pattern.search(text[max(0, found.start() - year_reach):found.end() + year_reach]):
+                    return True
+    return False
 
 
 def says_media(evidence, media):
@@ -564,7 +657,7 @@ def folder_guide(folders, decades):
                       "shanty channel uploads, fan songs. A fan cover or edit of a film, show, anime or "
                       "game song goes in that media's folder instead",
         "Transport-Fever": "Transport Fever 1 and 2 soundtracks",
-        inbox_name: "only if no folder fits, such as a song from before 1930",
+        unsorted: "only if no folder fits, such as a song from before 1930: it stays in the top Songs folder",
     }
     lines = []
     for f in folders:
@@ -576,19 +669,25 @@ def folder_guide(folders, decades):
     return "\n".join(lines)
 
 
-def song_prompt(facts, current_folder, folders, decades, results, pages):
+def song_prompt(facts, current_folder, folders, decades, results, pages, folder_media):
     out = ["DOWNLOAD (the tags the download tool wrote)"]
     out += [f"{k}: {v}" for k, v in facts.items() if v]
     out.append("")
-    if current_folder == inbox_name:
+    if current_folder == unsorted:
         out.append("FOLDERS (pick the one this song belongs in, by the rules)")
         out.append(folder_guide(folders, decades))
-    else:
-        out.append(f"FOLDERS: the user saved this song in '{current_folder}'. Answer '{current_folder}' "
-                   "unless it is clearly the wrong kind of folder for this song by the rules and the list "
-                   "below (for example an anime opening saved in Endings, a game song in Movies, a meme in "
-                   "a decade folder). A decade folder that doesn't fit the year is corrected afterwards, "
-                   "so don't move a song for its year.")
+    if current_folder in folder_media or current_folder in media_folders:
+        work = folder_media.get(current_folder) or media_folders[current_folder]
+        out.append(f"FOLDERS: the user saved this song in '{current_folder}', the folder for {work}. That "
+                   f"is evidence, from the user, that the song comes from {work}, even if no page says so: "
+                   "use it when you weigh the other evidence. Answer "
+                   f"'{current_folder}': a song saved in a media folder stays there.")
+    elif current_folder != unsorted:
+        # The folder is the user's: qwen4 doesn't choose it, but what the folder
+        # is for (the guide) is still evidence about the song
+        out.append(f"FOLDERS: the user saved this song in '{current_folder}'; answer '{current_folder}'. "
+                   "It stays there (a decade folder is corrected by the year afterwards). What the folder "
+                   "is for, below, is evidence about the song.")
         out.append(folder_guide(folders, decades))
     out.append("")
     out.append("SEARCH RESULTS")
@@ -625,10 +724,18 @@ def song_prompt(facts, current_folder, folders, decades, results, pages):
         "and a fan cover, remix, bass boost, slowed or other fan edit) takes ITS OWN release or upload "
         "year, not the original song's (Year 3, Year 7). Only remasters and re-recordings by the same "
         "artist take the original's year (Year 2). Classical music takes the year the piece was written, "
-        "never a recording's year (Year 8). For an old song, prefer the year a page states over memory.\n"
+        "never a recording's year (Year 8).\n"
+        "- Year, how to decide it (Year 7): gather every clue first: DOWNLOAD (its description too), the "
+        "results, the pages, and what you remember. Ranges and context are evidence: an album called "
+        "'Dance Bands of the Fifties', the artist's lifetime, the film a song was written for. A 'Released on' or ℗ "
+        "date on a streaming site or a 'Provided to YouTube' upload dates that release, often a "
+        "compilation or reissue: if other clues say the recording is older, the older year wins (Year 2, "
+        "Year 4). Compare them all and pick the year that fits best. If they only narrow it to a range, "
+        "give your best year in it and list year in guessed.\n"
         "- media: only a work that DOWNLOAD, the results or the pages tie this song to; never one you "
-        "recall from the tune or the artist alone. If the source names it in another language, use the "
-        "name from MEDIA ALREADY IN THE LIBRARY when it is the same work.\n"
+        "recall from the tune or the artist alone. If it is a work in MEDIA ALREADY IN THE LIBRARY, use "
+        "that spelling; a work not in that list is just as allowed, under its usual English name. "
+        "A song in Openings, Endings or OSTs always has media: its anime.\n"
         "- A song only used in a film, show or game, not written for it, has no media (Media 5).\n"
         "- song_name is never in Japanese, Chinese or Korean script: romanise it (Song name 2) and put the "
         "original script in other_title."
@@ -675,8 +782,8 @@ def write_tags(path, tags, art, kept):
     if tags["english"]:
         t.add(TXXX(encoding=3, desc="English title", text=tags["english"]))
     t.add(TXXX(encoding=3, desc=marker, text=tags["marker"]))
-    # Tagged by the rules, so build_review.py reads the song back from these tags
-    # instead of guessing again from scratch (build_review.CLEANED_TAG)
+    # Tagged by the rules: such a song is never picked up as new again, and a
+    # review (build_review.py, archived) reads it back from these tags
     t.add(TXXX(encoding=3, desc="Cleaned", text=datetime.date.today().isoformat()))
     for frame in kept:
         t.add(frame)
@@ -694,11 +801,26 @@ def write_ids(path, lines):
 
 
 def free_name(folder, name):
+    """name, or name with " (2)", " (3)"... added, so it matches no file in
+    folder. Compared ignoring case and accent composition, as the phone's
+    storage does: there "Song.mp3" and "song.mp3" are the same file."""
+    key = lambda n: nfc(n).casefold()
+    taken = {key(e.name) for e in os.scandir(folder)} if os.path.isdir(folder) else set()
     stem, ext = os.path.splitext(name)
     candidate, n = name, 2
-    while os.path.exists(os.path.join(folder, candidate)):
+    while key(candidate) in taken:
         candidate, n = f"{stem} ({n}){ext}", n + 1
     return candidate
+
+
+def song_file_name(tags):
+    """The library's usual file name, "Artist - Song name.mp3" (with the version
+    in brackets, like the title tag), made safe for Android's shared storage."""
+    artists = ", ".join(a for a in tags["artists"] if a != "Unknown")
+    name = tags["song_name"] + (f" [{tags['version']}]" if tags["version"] else "")
+    name = f"{artists} - {name}" if artists else name
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "-", name).strip(" .")[:180] or "Untitled"
+    return name + ".mp3"
 
 
 def notify(text):
@@ -713,8 +835,10 @@ def notify(text):
 def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known_names):
     genres, by_folder, by_media, by_artist, _ = genre_rules
     folder = os.path.basename(os.path.dirname(path))
+    if os.path.abspath(os.path.dirname(path)) == os.path.abspath(args.library):
+        folder = unsorted  # saved in the top folder: the model picks its folder
     facts, source = download_facts(path, br)
-    print(f"{folder}/{os.path.basename(path)}")
+    print(os.path.relpath(path, args.library))
     if args.verbose:
         print(f"  download says: {facts['title']!r} by {facts['artist (often the channel)']!r}")
 
@@ -735,16 +859,40 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
     pages = read_pages(results, about, args.verbose)
 
     # 2. the tags
-    choices = [f for f in folders if f != inbox_name] + [inbox_name]
-    answer = ask(args, rules_system,
-                 song_prompt(facts, folder, choices, decades, results[:10], pages),
-                 tag_schema([g for g, _ in genres], choices), "song")
+    choices = [f for f in folders if f != unsorted] + [unsorted]
+    # A request too long for qwen4's context is refused (HTTP 400): try again
+    # with fewer pages rather than lose the song
+    prompt_for = lambda n: song_prompt(facts, folder, choices, decades, results[:10], pages[:n], br.FOLDER_MEDIA)
+    schema = tag_schema([g for g, _ in genres], choices)
+    for keep in dict.fromkeys((len(pages), 1, 0)):
+        try:
+            try:
+                answer = ask(args, rules_system, prompt_for(keep), schema, "song", think=True)
+            except ValueError as error:
+                # Reasoning that ran away or broke the json: answer straight instead
+                print(color_text(f"  {error}; answering without reasoning", ansi_orange))
+                answer = ask(args, rules_system, prompt_for(keep), schema, "song")
+            break
+        except urllib.error.HTTPError as error:
+            if error.code != 400 or keep == 0:
+                raise
+            print(color_text(f"  too long for qwen4 with {keep} page(s), trying with fewer", ansi_orange))
+    if answer["_reasoning"]:
+        # Each song's reasoning, one file per song, to see why it chose what it did
+        keep_dir = os.path.join(work_root(), "reasoning")
+        os.makedirs(keep_dir, exist_ok=True)
+        with open(os.path.join(keep_dir, os.path.splitext(os.path.basename(path))[0][:150] + ".txt"), "w") as f:
+            f.write(answer["_reasoning"])
+        if args.verbose:
+            print(f"  reasoned for {len(answer['_reasoning'].split())} words")
+    pages = pages[:keep]  # the evidence checks below use only what qwen4 saw
 
     tags = {k: (answer.get(k) or "") for k in fields}
     # One name per artist (Artist(s) 3): "Benny Goodman", not "Benny Goodman and His Orchestra"
     tags["artists"] = [band_suffix.sub("", nfc(a).strip()) for a in answer.get("artists") or [] if a.strip()] or ["Unknown"]
     for k in ("song_name", "english", "other_title", "version", "media"):
         tags[k] = nfc(tags[k]).strip()
+    tags["version"] = tags["version"].strip("[]() ").strip()  # the title tag adds its own brackets
     # One spelling per artist and per media (Artist(s) 3): the library's, where it already has one
     known_artists, known_media = known_names
     tags["artists"] = list(dict.fromkeys(known_artists.get(loose(a), a) for a in tags["artists"]))
@@ -756,19 +904,29 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
                if g in fields and g != "folder" and answer.get(g)]
     notes = [answer.get("note", "").strip()] if answer.get("note", "").strip() else []
 
-    # The model's own "guessed" list is unreliable both ways, so the year and
-    # the media are checked against what the download and the pages say
+    # The model's own "guessed" list misses some guesses, so the year and the
+    # media are also checked against what the download and the pages say
     evidence = evidence_text(facts, results[:10], pages)
     if tags["year"].isdigit():
-        if says_year(evidence, tags["year"]):
-            guessed = [g for g in guessed if g != "year"]
-        elif "year" not in guessed:
+        # The song's name as the model, the library rules and the download give it,
+        # so a page naming "I Won't Back Down" counts for "I Won't Back Down [Cover]"
+        names = [tags["song_name"], tags["english"], tags["other_title"], facts["title"]]
+        names += [re.sub(r"\s*[(\[].*?[)\]]", "", n) for n in names if n]
+        # A year counts as found only if qwen4, having weighed the evidence, didn't
+        # call it a guess AND a source ties it to the song: either doubt is enough
+        if "year" not in guessed and not says_song_year(tags["year"], names, facts, results[:10], pages):
             guessed.append("year")
     if tags["media"] and not (says_media(evidence, tags["media"]) or says_media(evidence, said_media)):
-        # A media no source names is more often invented than right: leave it out
-        notes.append(f"media {tags['media']!r} left out: no source names it")
-        tags["media"] = ""
-        guessed = [g for g in guessed if g != "media"]
+        if folder in media_folders:
+            # The user's folder says what kind of work it is, so the media is
+            # kept, but which film or game it is stays a guess unless a source names it
+            if "media" not in guessed:
+                guessed.append("media")
+        elif folder not in br.FOLDER_MEDIA:  # there the folder names the media, set below
+            # A media no source names is more often invented than right: leave it out
+            notes.append(f"media {tags['media']!r} left out: no source names it")
+            tags["media"] = ""
+            guessed = [g for g in guessed if g != "media"]
 
     # Song names must be typeable (Song name 2): a name in Japanese, Chinese or
     # Korean script swaps with a latin other title, or is flagged if there is none
@@ -780,11 +938,15 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
             notes.append("song name is not romanised")
             guessed.append("song_name") if "song_name" not in guessed else None
 
-    # Where the song goes. A folder picked by hand is kept unless the model
-    # says it is the wrong kind of folder, or the year puts it in another decade
-    target = tags["folder"] if tags["folder"] in choices else folder
-    if folder != inbox_name and target == inbox_name:
-        target = folder  # Inbox is for waiting, never somewhere to move a placed song back to
+    # Where the song goes. Only a song saved in the top Songs folder gets the
+    # model's pick. A folder picked by hand is a whitelist matter: the decade
+    # folders are the only ones that depend on the release year, so a song saved
+    # in one may move to another decade by its year (below); a song saved in any
+    # other folder stays there (your decision, 26 December 2026)
+    if folder == unsorted:
+        target = tags["folder"] if tags["folder"] in choices else unsorted
+    else:
+        target = folder
     moved_why = "the model's pick" if target != folder else ""
     span = br.decade_range(target)
     if span and tags["year"].isdigit():
@@ -793,22 +955,31 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
             # The rules file decade songs by year: the year wins over anyone's pick of decade
             right = next((f for f in decades if br.decade_range(f) and
                           br.decade_range(f)[0] <= year <= br.decade_range(f)[1]), None)
-            if right and folder != inbox_name and target == folder and "year" in guessed:
+            if right and folder != unsorted and target == folder and "year" in guessed:
                 # A year from memory doesn't overrule the decade the user picked
                 notes.append(f"kept in {folder}; the guessed year {year} would put it in {right}")
             elif right:
                 target, moved_why = right, f"year {year}"
-            elif folder == inbox_name:
-                target, moved_why = inbox_name, ""
-                notes.append(f"year {year} has no decade folder, left in Inbox")
+            elif folder == unsorted:
+                target, moved_why = unsorted, ""
+                notes.append(f"year {year} has no decade folder, left where it was")
             else:
                 notes.append(f"year {year} has no decade folder, left in {target}")
-    if folder != inbox_name and target != folder:
+    if folder != unsorted and target != folder:
         notes.append(f"moved from {folder} to {target} ({moved_why})")
+    if target == unsorted:
+        target = top_name  # saved in the top folder and no folder fits: it stays there
 
-    # A single-franchise folder already says the media
+    # Openings, Endings and OSTs songs always come from an anime: a missing one is flagged
+    if target in ("Openings", "Endings", "OSTs") and not tags["media"]:
+        notes.append("no media found, though every song in this folder has one: check it")
+        guessed.append("media")
+
+    # A single-franchise folder already says the media: the user's choice of
+    # folder is the evidence for it
     if target in br.FOLDER_MEDIA:
         tags["media"] = br.FOLDER_MEDIA[target]
+        guessed = [g for g in guessed if g != "media"]
 
     # The genre by genres.tsv's rules where they decide it, the model's pick otherwise
     genre = tags["genre"]
@@ -832,8 +1003,29 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
     tags["source"] = source
     today = datetime.date.today().isoformat()
     tags["marker"] = f"qwen4 {today}; guessed: {', '.join(guessed) if guessed else 'nothing'}"
+    # The download's own tags, kept in original-tags.tsv since writing deletes them
+    original = {"folder": os.path.relpath(os.path.dirname(path), args.library), "file": os.path.basename(path),
+                "title": facts["title"], "artists": facts["artist (often the channel)"], "album": facts["album"],
+                "year": facts["year in the tags (the upload year, unless it came from YouTube Music)"],
+                "source": source or "", "spotify": ""}
     return {"path": path, "folder": folder, "target": target, "tags": tags, "guessed": guessed,
-            "notes": notes, "sources": answer.get("sources", [])[:4]}
+            "notes": notes, "sources": answer.get("sources", [])[:4], "original": original}
+
+
+def save_original(cleanup, number, original):
+    """Add the song's tags as downloaded to original-tags.tsv, before anything
+    changes them, so the library keeps a record of every song's starting point."""
+    path = os.path.join(cleanup, "original-tags.tsv")
+    first = not os.path.exists(path)
+    clean = lambda v: str(v or "").replace("\t", " ").replace("\n", " ")
+    with open(path, "a", encoding="utf-8") as handle:
+        if first:
+            handle.write("# Each song's tags before it was cleaned\n"
+                         "id\tfolder then\tfile then\ttitle\tartists\talbum\tyear\tsource link\tspotify link\tsaved\n")
+        handle.write("\t".join(clean(x) for x in (
+            number, original["folder"], original["file"], original["title"], original["artists"],
+            original["album"], original["year"], original["source"], original["spotify"],
+            datetime.date.today().isoformat())) + "\n")
 
 
 def apply_song(plan, args, ids_lines, known, work):
@@ -855,10 +1047,24 @@ def apply_song(plan, args, ids_lines, known, work):
     if path.lower().endswith(".mp3") or temp.lower().endswith(".mp3"):
         loudness.tag_file(temp)
 
+    # The song's permanent ID: its old line if it already has one, else the next free number
+    # (looked up by where the file really is; the top folder is ".")
+    old = (os.path.relpath(os.path.dirname(path), args.library), nfc(os.path.basename(path)))
+    number = known.get(old)
+    reused = number is not None
+    if not reused:
+        number = max(known.values(), default=0) + 1
+    save_original(args.cleanup, number, plan["original"])
+
     dest_dir = os.path.join(args.library, target)
     name = os.path.basename(temp)
-    if os.path.abspath(dest_dir) != os.path.abspath(os.path.dirname(path)) or name != os.path.basename(path):
-        name = free_name(dest_dir, name)  # never overwrite a song already there
+    if os.path.abspath(dest_dir) == os.path.abspath(os.path.dirname(path)):
+        # Staying where it was saved: PixelPlayer keeps the tags it first read
+        # for a path, so the song gets a new file name, the library's usual one.
+        # The original is still there at this point, so a name that is already
+        # the song's own comes back from free_name with " (2)" added
+        name = song_file_name(tags)
+    name = free_name(dest_dir, name)  # never overwrite a song already there
     dest = os.path.join(dest_dir, name)
     try:
         os.replace(temp, dest)
@@ -867,21 +1073,17 @@ def apply_song(plan, args, ids_lines, known, work):
     if os.path.abspath(dest) != os.path.abspath(path):
         os.remove(path)
 
-    # The song's permanent ID: its old line if build_review gave it one in Inbox, else the next free number
-    old = (folder, nfc(os.path.basename(path)))
-    number = known.get(old)
-    if number is not None:
+    if reused:
         ids_lines[:] = [f"{number}\t{target}\t{name}" if l.split("\t")[0] == str(number) else l for l in ids_lines]
         del known[old]
     else:
-        number = max(known.values(), default=0) + 1
         ids_lines.append(f"{number}\t{target}\t{name}")
     known[(target, nfc(name))] = number
     write_ids(os.path.join(args.cleanup, "ids.tsv"), ids_lines)
 
     for f in dict.fromkeys((folder, target)):  # the old folder's playlist drops the song, the new one adds it
         playlist = os.path.join(args.library, f, f"{f}.m3u")
-        if f != inbox_name and os.path.isfile(playlist):
+        if f != unsorted and os.path.isfile(playlist):
             m3update.sync(playlist)
 
     log = os.path.join(args.cleanup, "autotag-log.tsv")
@@ -917,7 +1119,6 @@ def show(plan):
 
 def main():
     args = get_args()
-    tagp.verbose = False
 
     # One run at a time: a nightly run and one started by hand would both pick the same songs
     lock_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()), "tagsong.lock")
@@ -929,10 +1130,14 @@ def main():
         return 0
 
     sys.path.insert(0, args.cleanup)
-    import build_review as br
+    import songrules as br  # .cleanup/songrules.py: the library's title, genre and folder rules
+
+    sync_playlists(args.library, args.dry_run)
 
     ids_path = os.path.join(args.cleanup, "ids.tsv")
     ids_lines, known = read_ids(ids_path)
+    if follow_moves(args, ids_lines, known) and not args.dry_run:
+        write_ids(ids_path, ids_lines)
     songs = find_new(args, known)
     if args.limit:
         songs = songs[:args.limit]
@@ -951,14 +1156,8 @@ def main():
     decades = sorted((d for d in genre_rules[4]), key=lambda f: br.decade_range(f) or (0,))
     folders = sorted(e.name for e in os.scandir(args.library)
                      if e.is_dir() and not e.name.startswith(".") and e.name not in not_a_home)
-    folders.append(inbox_name)
-    if not args.dry_run:
-        prepare_inbox(args.library, folders)
+    folders.append(unsorted)
 
-    # tagp starts its server on args.host's port; these give it this script's
-    # launcher arguments, and its log a place of its own beside this script's work
-    tagp.launcher_args = launcher_args
-    tagp.work_root = work_root
     try:
         started_search = start_searxng()
     except Exception as error:
@@ -980,12 +1179,16 @@ def main():
                     show(plan)
                     if not args.dry_run:
                         number, dest = apply_song(plan, args, ids_lines, known, work)
-                        moved = plan["target"] != plan["folder"] and plan["folder"] != inbox_name
+                        moved = plan["target"] != plan["folder"] and plan["folder"] != unsorted
                         done.append(plan["tags"]["title_tag"] +
                                     (f" (moved {plan['folder']} → {plan['target']})" if moved else ""))
                         print(f"  written as song {number}: {os.path.relpath(dest, args.library)}")
                     tagged += 1
-                except tagp.connection_errors as error:
+                except urllib.error.HTTPError as error:
+                    # qwen4 is there but refused this one request: only this song waits
+                    print(color_text(f"  failed: qwen4 refused the request ({error})", ansi_red))
+                    failed += 1
+                except qwen4job.connection_errors as error:
                     print(color_text(f"  qwen4 went away ({error}); the rest wait for the next run", ansi_red))
                     failed += 1
                     break
@@ -1000,7 +1203,7 @@ def main():
             shutil.rmtree(work, ignore_errors=True)
             if server is not None:
                 print("Stopping qwen4")
-                tagp.stop_server(server)
+                qwen4job.stop(server)
     finally:
         if started_search:
             stop_searxng()
@@ -1015,19 +1218,18 @@ def main():
     return temp_fail if search_down else 0
 
 
-def prepare_inbox(library, folders):
-    """Inbox holds a .nomedia file, so Android's media index, and with it
-    PixelPlayer, never sees a song before it is tagged: PixelPlayer keeps the
-    tags it first read and doesn't notice them change. Inbox/<folder> lets a
-    download say where it goes while staying hidden until it moves there."""
-    inbox = os.path.join(library, inbox_name)
-    os.makedirs(inbox, exist_ok=True)
-    nomedia = os.path.join(inbox, ".nomedia")
-    if not os.path.exists(nomedia):
-        open(nomedia, "w").close()
-    for f in folders:
-        if f != inbox_name:
-            os.makedirs(os.path.join(inbox, f), exist_ok=True)
+def sync_playlists(library, dry_run):
+    """Every folder's own m3u in step with the songs it holds, whether or not
+    there are new songs: songs added or deleted by hand too. (This replaced the
+    separate sync-playlists timer.) The hand-made m3us in the top folder are
+    never touched."""
+    for entry in sorted(os.scandir(library), key=lambda e: e.name):
+        playlist = os.path.join(entry.path, f"{entry.name}.m3u")
+        if entry.is_dir() and not entry.name.startswith(".") and os.path.isfile(playlist):
+            try:
+                m3update.sync(playlist, dry_run)
+            except Exception as error:
+                print(color_text(f"Warning: {entry.name}.m3u failed ({error})", ansi_orange))
 
 
 def work_root():
@@ -1041,13 +1243,14 @@ def work_root():
 def start_model(args):
     """Start qwen4 for this run on its own port. Never reuse a server that is
     already answering there: it may not be one this script can trust."""
-    try:
-        tagp.server("/health", args)
+    if qwen4job.answering(args.host):
         raise RuntimeError(f"something is already answering on port {args.port}; "
                            "tagsong only uses a qwen4 it started itself")
-    except tagp.connection_errors:
-        pass
-    return tagp.start_server(args)
+    try:
+        return qwen4job.start(args.host, launcher_args, os.path.join(work_root(), "qwen4.log"))
+    except qwen4job.NotEnoughMemory as error:
+        raise RuntimeError(f"not enough memory to start qwen4 ({error}). Nothing was tagged; "
+                           "the songs wait for the next run")
 
 
 if __name__ == "__main__":

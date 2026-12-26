@@ -33,8 +33,9 @@ Common flags across the converters: `-q/--quantiser` (AV1 quality, default
 | Script | What it does |
 | --- | --- |
 | `addsong` / `add_song.py` | Downloads a YouTube song as an mp3 into the music library, tags it, and adds it to a playlist's `.m3u`. The wrapper installs `mutagen` if missing. Supports `--list`, `--remove`, `--check`, and `--find`. |
-| `tagsong.py` | Tags new songs in the library by the library's own rules file with a local model: searches the web through a local SearXNG, reads the best few pages, and asks qwen4 (in llama.cpp, with no tools) for every field as json. Writes ID3v2.4 tags, marks which fields were guessed, gives the song a permanent ID, moves it out of an Inbox folder into the folder it belongs in, and updates the folder's m3u. Starts and stops its own qwen4 and SearXNG. `-n` shows what it would write. |
-| `m3update.py` | Keeps each folder's playlist in step with the folder, across the whole library: appends songs the playlist doesn't mention and removes entries for files that are gone. Handles accent-composed vs decomposed filenames so synced songs aren't added twice or dropped. |
+| `tagsong.py` | Tags new songs in the library by the library's own rules file with a local model: searches the web through a local SearXNG, reads the best few pages, and asks qwen4 (in llama.cpp, with no tools, reasoning before it answers) for every field as json. Checks the year and media against what the pages say, writes ID3v2.4 tags and ReplayGain, marks which fields were guessed, gives the song a permanent ID, moves a song saved in the library's top folder into the folder it belongs in (and renames one that stays put, so PixelPlayer reads it afresh), saves its download tags, and keeps every folder's m3u in step (through `m3update.py`), new songs or not. Starts and stops its own qwen4 and SearXNG. `-n` shows what it would write. |
+| `qwen4job.py` | Module shared by `tagp.py` and `tagsong.py`: starts a private qwen4 through the `qwen4` launcher, waits for it to load, sends requests, and shuts it down cleanly. Reports the launcher's memory-check refusals. |
+| `m3update.py` | Keeps each folder's playlist in step with the folder, across the whole library: appends songs the playlist doesn't mention and removes entries for files that are gone. Handles accent-composed vs decomposed filenames so synced songs aren't added twice or dropped. Run nightly by `tagsong.py`; also usable by hand. |
 
 `add_song.py` reads its settings from `config.ini` (see below) and needs
 `yt-dlp` and `mutagen`.
@@ -111,7 +112,6 @@ was due, it happens on the next login instead.
 | `convertp.py` | `convert-camera` | Daily (`convert-camera.timer`), on `~/Camera` |
 | `convertm.py` | `convert-camera` | After `convertp.py`, even if that failed |
 | `tagp.py` | `convert-camera` | Last, after `convertm.py` |
-| `m3update.py` | `sync-playlists` | Daily (`sync-playlists.timer`), on `~/Music/Songs` |
 | `tagsong.py` | `tag-songs` | Daily at 04:00 (`tag-songs.timer`), on `~/Music/Songs` |
 | `rdp-audio-switch` | `rdp-audio-switch` | Always, from login |
 | `phone-bookmark` | `phone-bookmark` | When GSConnect mounts the phone (`phone-bookmark.path`) |
@@ -131,22 +131,18 @@ Shrinks the Syncthing photo/video dump in `~/Camera`, then tags the photos.
   out, the kernel kills this rather than the desktop. Every step picks up where
   it left off on the next run.
 
-### sync-playlists
-
-Runs `m3update.py` on `~/Music/Songs`: appends new songs to each folder's own
-`<folder>.m3u`, leaves cross-folder playlists (`Night.m3u`, etc.) alone, and
-doesn't reorder existing lines. Sandboxed with `ProtectSystem=strict`,
-`ProtectHome=read-only`, `ReadWritePaths=~/Music/Songs`, and
-`PrivateNetwork=true`.
-
 ### tag-songs
 
 Runs `tagsong.py` on `~/Music/Songs` by the rules in
 `~/Music/Songs/.cleanup/metadata-rules.md`, using qwen4. Scheduled at 04:00,
 well after the midnight photo run, since both load qwen4 and can't fit in
-memory together. Exit code 75 (qwen4 had no room to start) counts as success
-(`SuccessExitStatus=75`); untouched songs are retried the next day. Same
-`OOMScoreAdjust=500` reasoning as above.
+memory together. Every run first brings each folder's own `<folder>.m3u` in
+step with its songs through `m3update.py` (this replaced the old
+`sync-playlists` timer); the cross-folder playlists in the top folder
+(`Night.m3u`, etc.) are left alone. It only starts qwen4 when there are new
+songs. Exit code 75 (qwen4 had no room to start, or every search engine
+failed) counts as success (`SuccessExitStatus=75`); untouched songs are
+retried the next day. Same `OOMScoreAdjust=500` reasoning as above.
 
 ### rdp-audio-switch
 
@@ -196,7 +192,8 @@ manual `systemctl --user start`s.
 - GNOME on Wayland and PyGObject (`python3-gobject`) for `tv-key` and
   `tv-scroll`
 - A local vision-model server (llama.cpp via the `qwen4` launcher in
-  `~/.local/bin`) for `tagp.py`
+  `~/.local/bin`, used through `qwen4job.py`) for `tagp.py` and `tagsong.py`;
+  podman with the SearXNG image for `tagsong.py`
 
 ## Layout
 
