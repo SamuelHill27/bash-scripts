@@ -20,6 +20,10 @@ Before writing a file or committing, make sure none of this goes in:
   from a gitignored config file or an environment variable.
 - **Personal identity**: email addresses, real names, phone numbers, addresses,
   and lists of accounts or sites used.
+- **Details of personal collections**: the music library's folder and playlist
+  names, the songs and artists in it, and the apps used with it. Keep them in the
+  library's own files (`~/Music/Songs/.cleanup/songrules.py` for `tagsong.py`),
+  and use made-up examples (`"Joe Example"`) in comments and prompts.
 - **Hardcoded home paths**: use `$HOME` / `os.path.expanduser("~")` instead of
   `/home/<user>`, and `$(id -u)` instead of a fixed `/run/user/1000`.
 - **Generated files**: `*.log`, `__pycache__/` and other output, which tends to

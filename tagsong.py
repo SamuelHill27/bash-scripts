@@ -26,7 +26,7 @@ song this script:
      folder keeps its songs, and a media folder counts as evidence for their
      media), and updates the m3u of each folder.
      A song that stays where it was saved is renamed "Artist - Song name.mp3",
-     since PixelPlayer only reads a song's tags again under a new path
+     since some phone players only read a song's tags again under a new path
 
 The model writes its best guess for everything. The fields it could not find in
 the download or on a page are listed in the song's TXXX:autotagged tag and in
@@ -73,16 +73,22 @@ audio_exts = (".mp3", ".opus", ".m4a", ".webm", ".ogg", ".flac")
 # The model's answer when no folder fits a song saved in the top Songs folder
 # (such as one from before 1930): it stays there
 unsorted = "none"
-# top-music is a playlist of copies, never a home for a new song
-not_a_home = {"top-music"}
-# Folders that stand for a media (Media 6). A song the user saves in one stays
-# there, and the folder counts as evidence for its media: the media itself where
-# the folder is one work (songrules.FOLDER_MEDIA), else what kind of work it is
-media_folders = {
-    "Legend-of-Zelda": "a Legend of Zelda game",
-    "Transport-Fever": "Transport Fever or Transport Fever 2",
-    "Ghibli": "a Studio Ghibli film",
-}
+# The library's own folders, read from its .cleanup/songrules.py by
+# library_settings(), so nothing about one library is written in this script:
+#   not_a_home      folders that are never a home for a new song
+#   media_folders   folders of several media of one kind: {folder: "a ... film"}
+#                   (songrules.FOLDER_MEDIA has the one-media folders)
+#   anime_folders   folders whose songs always have an anime as their media
+#   folder_guide    {folder: what it is for}, as qwen4 is told
+not_a_home, media_folders, anime_folders, folder_guide_text = set(), {}, (), {}
+
+
+def library_settings(rules):
+    global not_a_home, media_folders, anime_folders, folder_guide_text
+    not_a_home = set(getattr(rules, "NOT_A_HOME", ()))
+    media_folders = dict(getattr(rules, "MEDIA_KINDS", {}))
+    anime_folders = tuple(getattr(rules, "ANIME_FOLDERS", ()))
+    folder_guide_text = dict(getattr(rules, "FOLDER_GUIDE", {}))
 top_name = "."  # ids.tsv's folder for a song kept in the library's top folder
 
 marker = "autotagged"  # TXXX description of the tag that says the model wrote these tags
@@ -184,7 +190,7 @@ def follow_moves(args, ids_lines, known):
         return 0
     changed = 0
     places = [(top_name, args.library)] + [(e.name, e.path) for e in os.scandir(args.library)
-                                            if e.is_dir() and not e.name.startswith(".") and e.name != "top-music"]
+                                            if e.is_dir() and not e.name.startswith(".") and e.name not in not_a_home]
     for folder, where in places:
         for song in os.scandir(where):
             name = nfc(song.name)
@@ -224,7 +230,7 @@ def find_new(args, known):
                 and not is_cleaned(song.path):  # tagged already and kept here: no folder fitted it
             new.append(song.path)
     for entry in sorted(os.scandir(args.library), key=lambda e: e.name):
-        if not entry.is_dir() or entry.name.startswith(".") or entry.name == "top-music":
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name in not_a_home:
             continue
         for song in sorted(os.scandir(entry.path), key=lambda e: e.name):
             if not song.is_file() or not song.name.lower().endswith(audio_exts):
@@ -530,8 +536,8 @@ def system_prompt(rules, media):
 
 
 def loose(name):
-    """A spelling-blind key, so "The Black Eyed Peas" finds "Black Eyed Peas"
-    and "Big and Small" finds "Big & Small"."""
+    """A spelling-blind key, so "The Example Band" finds "Example Band"
+    and "Salt and Pepper" finds "Salt & Pepper"."""
     name = unicodedata.normalize("NFKD", name).lower().replace("&", " and ")
     name = re.sub(r"^the\s+|\s+(and|with) (his|her|their) (orchestra|band)$", "", name.strip())
     return re.sub(r"[^a-z0-9\u3040-\u9fff]", "", name)
@@ -551,8 +557,8 @@ def evidence_text(facts, results, pages):
 
 
 def flat(text):
-    """Lower case, accents off, punctuation to single spaces: "Boogie-Man (1960)"
-    reads "boogie man 1960", so names and years can be found in it."""
+    """Lower case, accents off, punctuation to single spaces: "Night-Train (1952)"
+    reads "night train 1952", so names and years can be found in it."""
     text = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text)).lower().replace("&", " and ")
     text = "".join(c for c in text if not unicodedata.combining(c))
     return " " + re.sub(r"[^a-z0-9\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", " ", text).strip() + " "
@@ -584,7 +590,7 @@ def says_song_year(year, names, facts, results, pages):
 
 def says_media(evidence, media):
     """True if the media's name appears in the evidence, ignoring case,
-    spacing and punctuation ("Miss Kobayashi's Dragon Maid" ~ "miss kobayashis dragon maid")."""
+    spacing and punctuation ("Someone's Big Adventure" ~ "someones big adventure")."""
     squash = lambda t: re.sub(r"[\W_]+", "", unicodedata.normalize("NFKD", t).lower().replace("&", "and"))
     return bool(squash(media)) and squash(media) in squash(evidence)
 
@@ -646,19 +652,8 @@ def tag_schema(genres, folders):
 
 
 def folder_guide(folders, decades):
-    described = {
-        "Movies": "film songs and scores", "TV": "live-action TV themes and songs",
-        "Cartoons": "western cartoon themes and scores", "Games": "video game music",
-        "Openings": "anime openings", "Endings": "anime endings",
-        "OSTs": "anime soundtrack pieces that are not an opening or ending", "Ghibli": "Studio Ghibli films",
-        "Classical": "classical music, opera, ballet", "Christmas": "Christmas songs",
-        "Hardbass": "hardbass", "Kevin-Macleod": "Kevin MacLeod's production music",
-        "Unofficial": "songs that only exist on YouTube or the internet: memes, YouTuber songs, sea "
-                      "shanty channel uploads, fan songs. A fan cover or edit of a film, show, anime or "
-                      "game song goes in that media's folder instead",
-        "Transport-Fever": "Transport Fever 1 and 2 soundtracks",
-        unsorted: "only if no folder fits, such as a song from before 1930: it stays in the top Songs folder",
-    }
+    described = dict(folder_guide_text)
+    described[unsorted] = "only if no folder fits, such as a song older than every decade folder: it stays in the top folder"
     lines = []
     for f in folders:
         if f in decades:
@@ -735,7 +730,7 @@ def song_prompt(facts, current_folder, folders, decades, results, pages, folder_
         "- media: only a work that DOWNLOAD, the results or the pages tie this song to; never one you "
         "recall from the tune or the artist alone. If it is a work in MEDIA ALREADY IN THE LIBRARY, use "
         "that spelling; a work not in that list is just as allowed, under its usual English name. "
-        "A song in Openings, Endings or OSTs always has media: its anime.\n"
+        + (f"A song in {', '.join(anime_folders)} always has media: its anime.\n" if anime_folders else "\n") +
         "- A song only used in a film, show or game, not written for it, has no media (Media 5).\n"
         "- song_name is never in Japanese, Chinese or Korean script: romanise it (Song name 2) and put the "
         "original script in other_title."
@@ -888,7 +883,7 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
     pages = pages[:keep]  # the evidence checks below use only what qwen4 saw
 
     tags = {k: (answer.get(k) or "") for k in fields}
-    # One name per artist (Artist(s) 3): "Benny Goodman", not "Benny Goodman and His Orchestra"
+    # One name per artist (Artist(s) 3): "Joe Example", not "Joe Example and His Orchestra"
     tags["artists"] = [band_suffix.sub("", nfc(a).strip()) for a in answer.get("artists") or [] if a.strip()] or ["Unknown"]
     for k in ("song_name", "english", "other_title", "version", "media"):
         tags[k] = nfc(tags[k]).strip()
@@ -909,7 +904,7 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
     evidence = evidence_text(facts, results[:10], pages)
     if tags["year"].isdigit():
         # The song's name as the model, the library rules and the download give it,
-        # so a page naming "I Won't Back Down" counts for "I Won't Back Down [Cover]"
+        # so a page naming "Some Song" counts for "Some Song [Cover]"
         names = [tags["song_name"], tags["english"], tags["other_title"], facts["title"]]
         names += [re.sub(r"\s*[(\[].*?[)\]]", "", n) for n in names if n]
         # A year counts as found only if qwen4, having weighed the evidence, didn't
@@ -970,8 +965,8 @@ def plan_song(path, args, br, rules_system, genre_rules, folders, decades, known
     if target == unsorted:
         target = top_name  # saved in the top folder and no folder fits: it stays there
 
-    # Openings, Endings and OSTs songs always come from an anime: a missing one is flagged
-    if target in ("Openings", "Endings", "OSTs") and not tags["media"]:
+    # Songs in the anime folders always come from an anime: a missing one is flagged
+    if target in anime_folders and not tags["media"]:
         notes.append("no media found, though every song in this folder has one: check it")
         guessed.append("media")
 
@@ -1059,7 +1054,7 @@ def apply_song(plan, args, ids_lines, known, work):
     dest_dir = os.path.join(args.library, target)
     name = os.path.basename(temp)
     if os.path.abspath(dest_dir) == os.path.abspath(os.path.dirname(path)):
-        # Staying where it was saved: PixelPlayer keeps the tags it first read
+        # Staying where it was saved: the phone's player keeps the tags it first read
         # for a path, so the song gets a new file name, the library's usual one.
         # The original is still there at this point, so a name that is already
         # the song's own comes back from free_name with " (2)" added
@@ -1131,6 +1126,7 @@ def main():
 
     sys.path.insert(0, args.cleanup)
     import songrules as br  # .cleanup/songrules.py: the library's title, genre and folder rules
+    library_settings(br)
 
     sync_playlists(args.library, args.dry_run)
 
